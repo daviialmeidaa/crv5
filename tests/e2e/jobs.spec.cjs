@@ -1,8 +1,8 @@
 const fs = require('fs'),
     path = require('path'),
     { spawnSync } = require('child_process');
-const { test, expect, runtime } = require('./support/fixtures.cjs');
-function run(job) {
+const { test, expect, runtime, auth } = require('./support/fixtures.cjs');
+function run(job, extraArgs = []) {
     const root = path.resolve(__dirname, '../..'),
         env = { ...process.env };
     if (fs.existsSync(root + '/.env'))
@@ -25,7 +25,8 @@ function run(job) {
             '--require',
             path.join(__dirname, 'support/external-services.cjs'),
             path.join(__dirname, 'support/run-job.cjs'),
-            job
+            job,
+            ...extraArgs
         ],
         { env, encoding: 'utf8', timeout: 15000 }
     );
@@ -74,4 +75,181 @@ test('Job Cobranca: busca agendamento com joins e persiste notificacao do usuari
         .filter(Boolean)
         .map((line) => JSON.parse(line));
     expect(emails.some((mail) => mail.html?.includes('QA-JOB-COBRANCA'))).toBe(true);
+});
+
+test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/7/15/30/45), respeita RBAC e idempotencia', async ({
+    db,
+    request
+}) => {
+    const bcrypt = require('bcryptjs');
+    const { getTodayInSaoPaulo } = require('../../app/services/cron_itens_arrematados');
+    const today = getTodayInSaoPaulo();
+
+    const addDays = (delta, fmt = 'br') => {
+        const d = new Date(Date.UTC(today.year, today.month - 1, today.day + delta));
+        const y = d.getUTCFullYear();
+        const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const day = String(d.getUTCDate()).padStart(2, '0');
+        return fmt === 'iso' ? `${y}-${m}-${day}` : `${day}/${m}/${y}`;
+    };
+
+    // Limpa registros anteriores caso o teste reexecute
+    await db.query(`DELETE FROM notifications WHERE module = 'ITENS_ARREMATADOS_VENCIMENTO'`);
+    await db.query(`DELETE FROM itens_arrematados."IA_NEXOMED" WHERE "COD_CONTRATO_CONCAT" LIKE 'QA-VENC-%'`);
+    await db.query(`DELETE FROM itens_arrematados."IA_BML" WHERE "COD_CONTRATO_CONCAT" LIKE 'QA-VENC-%'`);
+
+    // Cria perfis e usuarios de teste para validar RBAC estrito
+    await db.query(
+        `INSERT INTO roles (name, permissions, is_system)
+         VALUES
+           ('LC3', $1::jsonb, true),
+           ('OPME_ALERT', $2::jsonb, false)
+         ON CONFLICT (name) DO UPDATE SET permissions = EXCLUDED.permissions`,
+        [
+            JSON.stringify({ canViewLC: true, alertas_contratos_itens_arrematados: true }),
+            JSON.stringify({ canViewOPME: true, alertas_contratos_itens_arrematados: true })
+        ]
+    );
+
+    const hash = await bcrypt.hash(runtime.password, 4);
+    for (const [nome, email, role, active, firstAccess] of [
+        ['LC3 Alerta QA', 'lc3.alerta@example.invalid', 'LC3', true, false],
+        ['LC3 Inativo QA', 'lc3.inativo@example.invalid', 'LC3', false, false],
+        ['LC3 Primeiro Acesso', 'lc3.first@example.invalid', 'LC3', true, true],
+        ['LC1 Sem Alerta QA', 'lc1.sem@example.invalid', 'LC1', true, false],
+        ['OPME Alerta QA', 'opme.alerta@example.invalid', 'OPME_ALERT', true, false]
+    ]) {
+        await db.query(
+            `INSERT INTO users (nome, email, role, password_hash, first_access, is_active)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (email) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, first_access = EXCLUDED.first_access`,
+            [nome, email, role, hash, firstAccess, active]
+        );
+    }
+
+    // Recarrega cache RBAC do servidor web via salvamento legitimo de perfil como ADMIN
+    const adminHeaders = await auth(request, 'admin@example.invalid');
+    const saveRoleRes = await request.post('/api/perfis', {
+        headers: adminHeaders,
+        data: { name: 'LC3', permissions: { canViewLC: true, alertas_contratos_itens_arrematados: true } }
+    });
+    expect(saveRoleRes.status()).toBe(200);
+
+    // 10 linhas do mesmo contrato BIO857 vencendo HOJE (0 dias) -> deve virar apenas 1 linha no alerta
+    for (let i = 1; i <= 10; i++) {
+        await db.query(
+            `INSERT INTO itens_arrematados."IA_NEXOMED" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "MATERIAL", "DATA_TERMINO")
+             VALUES ('QA-VENC-BIO857', 'Hospital Hoje QA', 'SP', 'PE 01/2026', 'ATA', $1, $2)`,
+            [`Item ${i}`, addDays(0, 'br')]
+        );
+    }
+    // Nexomed 7 dias (ISO) e 45 dias (BR) + fora do marco + invalida
+    await db.query(
+        `INSERT INTO itens_arrematados."IA_NEXOMED" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "DATA_TERMINO")
+         VALUES
+           ('QA-VENC-NEXO7', 'Hospital 7d QA', 'GO', 'PE 07/2026', 'ATA', $1),
+           ('QA-VENC-NEXO45', 'Hospital 45d QA', 'MG', 'PE 45/2026', 'CONTRATO', $2),
+           ('QA-VENC-FORA', 'Hospital Fora QA', 'RJ', 'PE 99/2026', 'ATA', $3),
+           ('QA-VENC-NA', 'Hospital NA QA', 'RJ', 'PE 98/2026', 'ATA', 'N/A')`,
+        [addDays(7, 'iso'), addDays(45, 'br'), addDays(10, 'br')]
+    );
+    // BML 15 dias e 30 dias + CANCELADO
+    await db.query(
+        `INSERT INTO itens_arrematados."IA_BML" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "DATA_TERMINO")
+         VALUES
+           ('QA-VENC-BML15', 'Hospital BML 15d QA', 'BA', 'PE 15/2026', 'ATA', $1),
+           ('QA-VENC-BML30', 'Hospital BML 30d QA', 'PR', 'PE 30/2026', 'ATA', $2),
+           ('QA-VENC-BML-CANC', 'Hospital Cancelado', 'PR', 'PE 00/2026', 'ATA', 'CANCELADO')`,
+        [addDays(15, 'br'), addDays(30, 'br')]
+    );
+
+    const readAlertEmails = () =>
+        fs
+            .readFileSync(runtime.mailbox, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .filter((mail) => mail.subject?.includes('Itens Arrematados'));
+
+    const beforeEmailsCount = readAlertEmails().length;
+
+    // Executa 2x no mesmo dia para comprovar idempotencia
+    run('itens_arrematados');
+    run('itens_arrematados');
+
+    const notifsDb = await db.query(
+        `SELECT * FROM notifications WHERE module = 'ITENS_ARREMATADOS_VENCIMENTO' AND action = $1`,
+        [`VENC_${today.iso}`]
+    );
+    expect(notifsDb.rowCount).toBe(1);
+    const notifMsg = notifsDb.rows[0].message;
+    // BIO857 deduplicado para 1 unica ocorrencia
+    expect(notifMsg.match(/QA-VENC-BIO857/g)?.length).toBe(1);
+    expect(notifMsg).toContain('10 itens');
+    expect(notifMsg).not.toContain('QA-VENC-FORA');
+    expect(notifMsg).not.toContain('QA-VENC-NA');
+    expect(notifMsg).not.toContain('QA-VENC-BML-CANC');
+
+    const alertEmails = readAlertEmails();
+    expect(alertEmails.length).toBe(beforeEmailsCount + 1); // Apenas 1 envio mesmo rodando 2x
+    const mail = alertEmails[alertEmails.length - 1];
+
+    // Destinatarios RBAC: ADMIN (automatico) + LC3 ativo + OPME_ALERT ativo
+    expect(mail.to).toContain('admin@example.invalid');
+    expect(mail.to).toContain('lc3.alerta@example.invalid');
+    expect(mail.to).toContain('opme.alerta@example.invalid');
+    expect(mail.to).not.toContain('lc1.sem@example.invalid');
+    expect(mail.to).not.toContain('lc3.inativo@example.invalid');
+    expect(mail.to).not.toContain('lc3.first@example.invalid');
+    expect(mail.to).not.toContain('reader@example.invalid');
+
+    // Blocos separados por empresa e ordenados por urgencia
+    expect(mail.html.match(/QA-VENC-BIO857/g)?.length).toBe(1);
+    expect(mail.html).toContain('Unidade Nexomed');
+    expect(mail.html).toContain('Unidade BML');
+    expect(mail.html.indexOf('Vence HOJE')).toBeLessThan(mail.html.indexOf('Vence em 7 dias'));
+    expect(mail.html.indexOf('Vence em 7 dias')).toBeLessThan(mail.html.indexOf('Vence em 45 dias'));
+    expect(mail.html.indexOf('Vence em 15 dias')).toBeLessThan(mail.html.indexOf('Vence em 30 dias'));
+
+    // Verifica isolamento no sininho via /api/notifications
+    const lc3Headers = await auth(request, 'lc3.alerta@example.invalid');
+    const lc1Headers = await auth(request, 'lc1.sem@example.invalid');
+    const opmeHeaders = await auth(request, 'opme.alerta@example.invalid');
+
+    const lc3Notifs = await (await request.get('/api/notifications', { headers: lc3Headers })).json();
+    const lc1Notifs = await (await request.get('/api/notifications', { headers: lc1Headers })).json();
+    const opmeNotifs = await (await request.get('/api/notifications', { headers: opmeHeaders })).json();
+    const adminNotifsBefore = await (await request.get('/api/notifications', { headers: adminHeaders })).json();
+
+    expect(lc3Notifs.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(true);
+    expect(adminNotifsBefore.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(true);
+    expect(lc1Notifs.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(false);
+    // Perfil fora de LC* com a permissao ve APENAS alertas de vencimento (sem vazar AGENDA)
+    expect(opmeNotifs.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(true);
+    expect(opmeNotifs.every((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(true);
+
+    // ADMIN pode desativar alertas_contratos_itens_arrematados para si mantendo permissoes vitais
+    const disableAdminAlert = await request.post('/api/perfis', {
+        headers: adminHeaders,
+        data: { name: 'ADMIN', permissions: { alertas_contratos_itens_arrematados: false } }
+    });
+    expect(disableAdminAlert.status()).toBe(200);
+
+    const adminNotifsAfter = await (await request.get('/api/notifications', { headers: adminHeaders })).json();
+    expect(adminNotifsAfter.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(false);
+
+    run('itens_arrematados', ['--force']);
+    const afterForceEmails = readAlertEmails();
+    const lastMail = afterForceEmails[afterForceEmails.length - 1];
+    expect(lastMail.to).not.toContain('admin@example.invalid');
+    expect(lastMail.to).toContain('lc3.alerta@example.invalid');
+    expect(lastMail.to).toContain('opme.alerta@example.invalid');
+
+    // Reativa ADMIN ao final para nao afetar outros testes
+    const reenableAdmin = await request.post('/api/perfis', {
+        headers: adminHeaders,
+        data: { name: 'ADMIN', permissions: { alertas_contratos_itens_arrematados: true } }
+    });
+    expect(reenableAdmin.status()).toBe(200);
 });

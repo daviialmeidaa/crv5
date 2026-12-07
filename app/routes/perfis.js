@@ -3,6 +3,7 @@ const router = express.Router();
 const pgPool = require('../db/pgConnection');
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { requirePermission, requireAnyPermission, loadCustomRoles } = require('../middleware/rbac');
+const eventBus = require('../services/eventBus');
 
 // Aplicar middleware de autenticação em todas as rotas
 router.use(authMiddleware);
@@ -41,10 +42,25 @@ router.post('/', requirePermission('canManageRoles'), async (req, res) => {
             isSystem = check.rows[0].is_system;
         }
 
-        // Se for ADMIN, não permite remover nenhuma permissão vital
+        // Se for ADMIN, não permite remover nenhuma permissão vital,
+        // mas permite ativar/desativar alertas_contratos_itens_arrematados.
         let finalPermissions = permissions;
         if (upperName === 'ADMIN') {
-            finalPermissions = { canViewCR: true, canViewLC: true, canViewUsers: true, canManageUsers: true, canViewClientes: true, canCreateUsers: true, canManageRoles: true, canResetHeroku: true, canViewOPME: true, canReceiveEmailsLC: true, canReceiveEmailsCR: true, canViewCustos: true };
+            finalPermissions = {
+                canViewCR: true,
+                canViewLC: true,
+                canViewUsers: true,
+                canManageUsers: true,
+                canViewClientes: true,
+                canCreateUsers: true,
+                canManageRoles: true,
+                canResetHeroku: true,
+                canViewOPME: true,
+                canReceiveEmailsLC: true,
+                canReceiveEmailsCR: true,
+                canViewCustos: true,
+                alertas_contratos_itens_arrematados: permissions.alertas_contratos_itens_arrematados !== false
+            };
         }
 
         await pgPool.query(`
@@ -54,8 +70,9 @@ router.post('/', requirePermission('canManageRoles'), async (req, res) => {
             SET permissions = EXCLUDED.permissions
         `, [upperName, JSON.stringify(finalPermissions), isSystem]);
 
-        // Atualiza a memória cache do RBAC em tempo real
+        // Atualiza a memória cache do RBAC em tempo real e notifica streams SSE abertos
         await loadCustomRoles(pgPool);
+        eventBus.emit('refresh');
 
         res.json({ success: true, message: 'Perfil salvo com sucesso!' });
     } catch (err) {
@@ -83,8 +100,9 @@ router.delete('/:name', requirePermission('canManageRoles'), async (req, res) =>
 
         await pgPool.query('DELETE FROM roles WHERE name = $1', [name]);
 
-        // Atualiza a memória cache do RBAC em tempo real
+        // Atualiza a memória cache do RBAC em tempo real e notifica streams SSE abertos
         await loadCustomRoles(pgPool);
+        eventBus.emit('refresh');
 
         res.json({ success: true, message: 'Perfil excluído com sucesso!' });
     } catch (err) {

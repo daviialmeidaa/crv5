@@ -1,5 +1,7 @@
+const CONTRACT_EXPIRY_ALERT_PERMISSION = 'alertas_contratos_itens_arrematados';
+
 let rolePermissionsCache = {
-    'ADMIN': { canViewCR: true, canViewLC: true, canViewUsers: true, canManageUsers: true, canViewClientes: true, canCreateUsers: true, canManageRoles: true, canResetHeroku: true, canViewOPME: true, canReceiveEmailsLC: true, canReceiveEmailsCR: true, canViewCustos: true }
+    'ADMIN': { canViewCR: true, canViewLC: true, canViewUsers: true, canManageUsers: true, canViewClientes: true, canCreateUsers: true, canManageRoles: true, canResetHeroku: true, canViewOPME: true, canReceiveEmailsLC: true, canReceiveEmailsCR: true, canViewCustos: true, [CONTRACT_EXPIRY_ALERT_PERMISSION]: true }
 };
 
 const loadCustomRoles = async (pgPool) => {
@@ -52,7 +54,26 @@ const canInteractWithRole = (myRole, targetRole) => {
 };
 
 const getPermissionsForRole = (role) => {
-    return rolePermissionsCache[role] || { canViewCR: false, canViewLC: false, canViewUsers: false, canManageUsers: false, canViewClientes: false, canViewOPME: false };
+    const cached = rolePermissionsCache[role];
+    if (!cached) {
+        return { canViewCR: false, canViewLC: false, canViewUsers: false, canManageUsers: false, canViewClientes: false, canViewOPME: false, [CONTRACT_EXPIRY_ALERT_PERMISSION]: false };
+    }
+    if (role && role.trim().toUpperCase() === 'ADMIN') {
+        return {
+            ...cached,
+            [CONTRACT_EXPIRY_ALERT_PERMISSION]: cached[CONTRACT_EXPIRY_ALERT_PERMISSION] !== false
+        };
+    }
+    return cached;
+};
+
+const hasContractExpiryAlertPermission = (role, permissions) => {
+    if (!role) return false;
+    const perms = permissions || getPermissionsForRole(role);
+    if (role.trim().toUpperCase() === 'ADMIN') {
+        return perms[CONTRACT_EXPIRY_ALERT_PERMISSION] !== false;
+    }
+    return Boolean(perms[CONTRACT_EXPIRY_ALERT_PERMISSION]);
 };
 
 const requirePermission = (permissionKey) => {
@@ -85,10 +106,12 @@ const requireAnyPermission = (permissionKeys) => {
 };
 
 module.exports = {
+    CONTRACT_EXPIRY_ALERT_PERMISSION,
     loadCustomRoles,
     getRoleLevel,
     canInteractWithRole,
     getPermissionsForRole,
+    hasContractExpiryAlertPermission,
     requirePermission,
     requireAnyPermission
 };

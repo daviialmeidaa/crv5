@@ -10,7 +10,8 @@ const SYSTEM_PERMISSIONS = [
     { id: 'canResetHeroku', name: 'Ferramenta de Reset do Heroku' },
     { id: 'canReceiveEmailsLC', name: 'Notificações: E-mails de Licitações' },
     { id: 'canReceiveEmailsCR', name: 'Notificações: E-mails de Cobrança' },
-    { id: 'canViewCustos', name: 'Módulo Custos Produtos' }
+    { id: 'canViewCustos', name: 'Módulo Custos Produtos' },
+    { id: 'alertas_contratos_itens_arrematados', name: 'Alertas: Vencimento de Contratos (Itens Arrematados)' }
 ];
 
 const PerfisModule = (() => {
@@ -124,6 +125,10 @@ const PerfisModule = (() => {
         for (const [key, val] of Object.entries(role.permissions)) {
             if (val) selectedPermissions.add(key);
         }
+        // ADMIN recebe alertas_contratos_itens_arrematados automaticamente, podendo desativar explicitamente
+        if (role.name === 'ADMIN' && role.permissions.alertas_contratos_itens_arrematados === undefined) {
+            selectedPermissions.add('alertas_contratos_itens_arrematados');
+        }
 
         els.formName.value = role.name;
         els.formName.readOnly = role.is_system; // Nativo não muda nome
@@ -190,9 +195,15 @@ const PerfisModule = (() => {
             permissions[p.id] = selectedPermissions.has(p.id);
         });
 
-        // Garantir que ADMIN tem tudo sempre para evitar que o usuario quebre o proprio acesso
+        // Garantir que ADMIN mantém todas as permissões vitais, permitindo alternar alertas_contratos_itens_arrematados
         if (name === 'ADMIN') {
-            SYSTEM_PERMISSIONS.forEach(p => permissions[p.id] = true);
+            SYSTEM_PERMISSIONS.forEach(p => {
+                if (p.id === 'alertas_contratos_itens_arrematados') {
+                    permissions[p.id] = selectedPermissions.has(p.id);
+                } else {
+                    permissions[p.id] = true;
+                }
+            });
         }
 
         try {

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pgPool = require('../db/pgConnection');
 const { authMiddleware } = require('../middleware/authMiddleware');
+const { getPermissionsForRole, hasContractExpiryAlertPermission } = require('../middleware/rbac');
 const eventBus = require('../services/eventBus');
 
 // Middleware global para todas as rotas de notificação
@@ -9,17 +10,44 @@ router.use(authMiddleware);
 
 // Helpers
 const allowedRoles = ['ADMIN', 'LC1', 'LC2', 'LC3', 'LC4'];
+const CONTRACT_EXPIRY_MODULE = 'ITENS_ARREMATADOS_VENCIMENTO';
 
-function canAccessNotifications(role) {
-    return allowedRoles.includes(role);
+function getNotificationAccess(role) {
+    const hasStandardAccess = allowedRoles.includes(role);
+    const hasContractAlerts = hasContractExpiryAlertPermission(role, getPermissionsForRole(role));
+    return {
+        hasStandardAccess,
+        hasContractAlerts,
+        canAccess: hasStandardAccess || hasContractAlerts
+    };
+}
+
+function buildVisibilityClause(access) {
+    const standardClause = `(
+        n.module != 'COBRANCA'
+        OR n.created_by = $1
+        OR (SELECT email FROM users WHERE id = $1) = 'davi.almeida@iebtinnovation.com'
+    )`;
+
+    if (access.hasStandardAccess && access.hasContractAlerts) {
+        return `(n.module = '${CONTRACT_EXPIRY_MODULE}' OR ${standardClause})`;
+    }
+    if (access.hasStandardAccess) {
+        return `(n.module != '${CONTRACT_EXPIRY_MODULE}' AND ${standardClause})`;
+    }
+    if (access.hasContractAlerts) {
+        return `(n.module = '${CONTRACT_EXPIRY_MODULE}')`;
+    }
+    return '(FALSE)';
 }
 
 // GET /api/notifications/stream (Server-Sent Events)
 router.get('/stream', async (req, res) => {
     const userId = req.user.id;
     const userRole = req.user.role;
+    const access = getNotificationAccess(userRole);
 
-    if (!canAccessNotifications(userRole)) {
+    if (!access.canAccess) {
         return res.status(403).json({ error: 'Acesso negado' });
     }
 
@@ -32,6 +60,8 @@ router.get('/stream', async (req, res) => {
     // Função que busca as notificações do banco e envia para o cliente
     const sendNotifications = async () => {
         try {
+            const liveAccess = getNotificationAccess(userRole);
+            const whereClause = buildVisibilityClause(liveAccess);
             const query = `
                 SELECT 
                     n.id, 
@@ -45,9 +75,7 @@ router.get('/stream', async (req, res) => {
                 FROM notifications n
                 LEFT JOIN users u ON n.created_by = u.id
                 LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = $1
-                WHERE n.module != 'COBRANCA' 
-                   OR n.created_by = $1 
-                   OR (SELECT email FROM users WHERE id = $1) = 'davi.almeida@iebtinnovation.com'
+                WHERE ${whereClause}
                 ORDER BY n.created_at DESC
                 LIMIT 50
             `;
@@ -83,11 +111,13 @@ router.get('/', async (req, res) => {
     try {
         const userId = req.user.id;
         const userRole = req.user.role;
+        const access = getNotificationAccess(userRole);
 
-        if (!canAccessNotifications(userRole)) {
+        if (!access.canAccess) {
             return res.json([]); // Retorna vazio se não tiver acesso
         }
 
+        const whereClause = buildVisibilityClause(access);
         const query = `
             SELECT 
                 n.id, 
@@ -101,9 +131,7 @@ router.get('/', async (req, res) => {
             FROM notifications n
             LEFT JOIN users u ON n.created_by = u.id
             LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = $1
-            WHERE n.module != 'COBRANCA' 
-               OR n.created_by = $1 
-               OR (SELECT email FROM users WHERE id = $1) = 'davi.almeida@iebtinnovation.com'
+            WHERE ${whereClause}
             ORDER BY n.created_at DESC
             LIMIT 50
         `;
@@ -123,16 +151,20 @@ router.post('/read', async (req, res) => {
         const userId = req.user.id;
         const userRole = req.user.role;
         const { notificationId, markAll } = req.body;
+        const access = getNotificationAccess(userRole);
 
-        if (!canAccessNotifications(userRole)) {
+        if (!access.canAccess) {
             return res.status(403).json({ error: 'Acesso negado' });
         }
 
+        const whereClause = buildVisibilityClause(access);
+
         if (markAll) {
-            // Pega todas as notificações que não foram lidas
+            // Pega apenas as notificações visíveis ao usuário que ainda não foram lidas
             const unreadQuery = `
-                SELECT id FROM notifications
-                WHERE id NOT IN (SELECT notification_id FROM notification_reads WHERE user_id = $1)
+                SELECT n.id FROM notifications n
+                WHERE ${whereClause}
+                  AND n.id NOT IN (SELECT notification_id FROM notification_reads WHERE user_id = $1)
             `;
             const unreadResult = await pgPool.query(unreadQuery, [userId]);
             
@@ -154,6 +186,14 @@ router.post('/read', async (req, res) => {
         }
 
         if (notificationId) {
+            const visibleCheck = await pgPool.query(
+                `SELECT n.id FROM notifications n WHERE n.id = $2 AND ${whereClause}`,
+                [userId, notificationId]
+            );
+            if (visibleCheck.rows.length === 0) {
+                return res.status(404).json({ error: 'Notificação não encontrada ou sem permissão.' });
+            }
+
             await pgPool.query(`
                 INSERT INTO notification_reads (user_id, notification_id)
                 VALUES ($1, $2)
