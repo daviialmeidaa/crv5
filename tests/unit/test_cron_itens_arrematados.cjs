@@ -149,9 +149,34 @@ test('buildNotificationMessage e buildEmailHtml ordenam por urgencia, separam em
     assert.ok(msg.includes('&lt;script&gt;xss&lt;/script&gt;'));
 
     const html = buildEmailHtml(grouped, '01/06/2026');
-    assert.ok(html.includes('Unidade Nexomed (2)'));
-    assert.ok(html.includes('Unidade BML (2)'));
+    assert.ok(html.includes('Nexomed (2)'));
+    assert.ok(html.includes('BML (2)'));
+    assert.ok(!html.includes('Unidade Nexomed'));
+    assert.ok(!html.includes('Unidade BML'));
     assert.ok(!html.includes('<script>'));
     assert.ok(html.includes(escapeHtml('Hospital "A" & B')));
     assert.ok(html.indexOf('Vence HOJE') < html.indexOf('Vence em 15 dias'));
+    assert.ok(!html.includes('Acessar Itens Arrematados'));
+    assert.ok(!html.includes('desconsidere'));
+    assert.ok(!html.includes('Equipe HUB Nexomed'));
+    assert.ok(html.includes('Hub Nexomed'));
+});
+
+test('buildEmailHtml omite completamente empresa sem contratos (tabela, KPI e preheader)', () => {
+    const onlyNexomed = {
+        NEXOMED: {
+            0: [],
+            7: [{ codContrato: 'BIO777', orgao: 'Hospital Único', uf: 'SP', edital: 'PE 77', tipoContrato: 'ATA', dataTerminoFormatted: '08/06/2026', qtdItens: 2 }],
+            15: [],
+            30: [],
+            45: []
+        },
+        BML: { 0: [], 7: [], 15: [], 30: [], 45: [] }
+    };
+
+    const html = buildEmailHtml(onlyNexomed, '01/06/2026');
+    assert.ok(html.includes('Nexomed (1)'));
+    assert.ok(!html.includes('BML ('));
+    assert.ok(!html.includes('>BML<'));
+    assert.ok(!html.includes('Nexomed e BML'));
 });

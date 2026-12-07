@@ -206,8 +206,10 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
 
     // Blocos separados por empresa e ordenados por urgencia
     expect(mail.html.match(/QA-VENC-BIO857/g)?.length).toBe(1);
-    expect(mail.html).toContain('Unidade Nexomed');
-    expect(mail.html).toContain('Unidade BML');
+    expect(mail.html).toContain('Nexomed (3)');
+    expect(mail.html).toContain('BML (2)');
+    expect(mail.html).not.toContain('Unidade Nexomed');
+    expect(mail.html).not.toContain('Unidade BML');
     expect(mail.html.indexOf('Vence HOJE')).toBeLessThan(mail.html.indexOf('Vence em 7 dias'));
     expect(mail.html.indexOf('Vence em 7 dias')).toBeLessThan(mail.html.indexOf('Vence em 45 dias'));
     expect(mail.html.indexOf('Vence em 15 dias')).toBeLessThan(mail.html.indexOf('Vence em 30 dias'));

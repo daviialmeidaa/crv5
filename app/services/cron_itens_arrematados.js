@@ -267,82 +267,410 @@ function buildNotificationMessage(groupedByCompany, todayFormatted, milestones =
     return lines.join('\n');
 }
 
+const MILESTONE_STYLES = Object.freeze({
+    0: {
+        bg: '#fef2f2',
+        border: '#dc2626',
+        text: '#991b1b',
+        badgeBg: '#dc2626',
+        badgeText: '#ffffff',
+        tag: 'URGENTE'
+    },
+    7: {
+        bg: '#fff7ed',
+        border: '#ea580c',
+        text: '#9a3412',
+        badgeBg: '#ea580c',
+        badgeText: '#ffffff',
+        tag: 'ALTA PRIORIDADE'
+    },
+    15: {
+        bg: '#fffbeb',
+        border: '#d97706',
+        text: '#92400e',
+        badgeBg: '#d97706',
+        badgeText: '#ffffff',
+        tag: 'ATENÇÃO'
+    },
+    30: {
+        bg: '#eff6ff',
+        border: '#2563eb',
+        text: '#1e40af',
+        badgeBg: '#2563eb',
+        badgeText: '#ffffff',
+        tag: 'ACOMPANHAMENTO'
+    },
+    45: {
+        bg: '#ecfeff',
+        border: '#0097A7',
+        text: '#006064',
+        badgeBg: '#0097A7',
+        badgeText: '#ffffff',
+        tag: 'PLANEJAMENTO'
+    }
+});
+
+const COMPANY_STYLES = Object.freeze({
+    NEXOMED: { accent: '#0097A7', headerBg: '#0f172a', badgeBg: '#e0f7fa', badgeText: '#006064' },
+    BML: { accent: '#2563eb', headerBg: '#1e293b', badgeBg: '#dbeafe', badgeText: '#1e40af' }
+});
+
+function buildEmailSubject(groupedByCompany, todayFormatted, milestones = MILESTONES) {
+    const total = COMPANIES.reduce(
+        (sum, company) => sum + countCompanyContracts(groupedByCompany[company.key], milestones),
+        0
+    );
+    const dueToday = COMPANIES.reduce(
+        (sum, company) => sum + (groupedByCompany[company.key]?.[0]?.length || 0),
+        0
+    );
+    const todaySuffix = dueToday > 0 ? ` — ${dueToday} vence(m) HOJE` : '';
+    return `⚠️ Alerta de Vencimento de Contratos (${total}) - Itens Arrematados (${todayFormatted})${todaySuffix}`;
+}
+
 /**
- * Esqueleto inicial de HTML para o e-mail de alerta (layout sera refinado em etapa posterior).
- * Mantem blocos por empresa (Nexomed / BML) e sub-blocos por urgencia (Hoje -> 7 -> 15 -> 30 -> 45).
+ * Template HTML corporativo compativel com Microsoft Outlook (Word engine),
+ * Outlook Web, Gmail e Apple Mail (tabelas aninhadas, CSS inline, bgcolor e MSO wrappers).
  */
 function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONES) {
+    const nexomedTotal = countCompanyContracts(groupedByCompany.NEXOMED || {}, milestones);
+    const bmlTotal = countCompanyContracts(groupedByCompany.BML || {}, milestones);
+    const totalContracts = nexomedTotal + bmlTotal;
+    const urgentTotal =
+        ((groupedByCompany.NEXOMED?.[0]?.length || 0) +
+            (groupedByCompany.NEXOMED?.[7]?.length || 0) +
+            (groupedByCompany.BML?.[0]?.length || 0) +
+            (groupedByCompany.BML?.[7]?.length || 0));
+
+    const hubUrl = (process.env.HUB_PUBLIC_URL || 'https://hub.nexomed.com.br').replace(/\/+$/, '');
+    const logoUrl = `${hubUrl}/assets/images/logo.png`;
+    const year = new Date().getFullYear();
+
+    const activeCompanyLabels = COMPANIES
+        .filter((company) => countCompanyContracts(groupedByCompany[company.key] || {}, milestones) > 0)
+        .map((company) => company.label);
+    const companiesSummaryText = activeCompanyLabels.join(' e ');
+
+    const kpiCards = [
+        {
+            label: 'Total no Alerta',
+            value: totalContracts,
+            bg: '#f9fafb',
+            border: '#e5e7eb',
+            top: '#111827',
+            labelColor: '#6b7280',
+            valueColor: '#111827'
+        }
+    ];
+    if (nexomedTotal > 0) {
+        kpiCards.push({
+            label: 'Nexomed',
+            value: nexomedTotal,
+            bg: '#f9fafb',
+            border: '#e5e7eb',
+            top: '#0097A7',
+            labelColor: '#6b7280',
+            valueColor: '#00838F'
+        });
+    }
+    if (bmlTotal > 0) {
+        kpiCards.push({
+            label: 'BML',
+            value: bmlTotal,
+            bg: '#f9fafb',
+            border: '#e5e7eb',
+            top: '#2563eb',
+            labelColor: '#6b7280',
+            valueColor: '#1e40af'
+        });
+    }
+    kpiCards.push({
+        label: 'Hoje / 7 Dias',
+        value: urgentTotal,
+        bg: urgentTotal > 0 ? '#fef2f2' : '#f9fafb',
+        border: urgentTotal > 0 ? '#fecaca' : '#e5e7eb',
+        top: urgentTotal > 0 ? '#dc2626' : '#9ca3af',
+        labelColor: urgentTotal > 0 ? '#991b1b' : '#6b7280',
+        valueColor: urgentTotal > 0 ? '#b91c1c' : '#374151'
+    });
+
+    const kpiColWidth = `${Math.floor(100 / kpiCards.length)}%`;
+    const kpiCellsHtml = kpiCards
+        .map((card, idx) => {
+            const padLeft = idx === 0 ? '0' : '6px';
+            const padRight = idx === kpiCards.length - 1 ? '0' : '6px';
+            return `
+                <td width="${kpiColWidth}" style="padding:0 ${padRight} 0 ${padLeft};">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${card.bg}" style="width:100%;background-color:${card.bg};border:1px solid ${card.border};border-top:3px solid ${card.top};border-collapse:collapse;">
+                        <tr>
+                            <td style="padding:10px 12px;">
+                                <div style="font-family:Arial,Helvetica,sans-serif;font-size:10px;font-weight:700;color:${card.labelColor};text-transform:uppercase;letter-spacing:0.5px;">${escapeHtml(card.label)}</div>
+                                <div style="font-family:Arial,Helvetica,sans-serif;font-size:20px;font-weight:700;color:${card.valueColor};padding-top:4px;">${card.value}</div>
+                            </td>
+                        </tr>
+                    </table>
+                </td>
+            `;
+        })
+        .join('');
+
     let sectionsHtml = '';
 
     for (const company of COMPANIES) {
-        const buckets = groupedByCompany[company.key];
+        const buckets = groupedByCompany[company.key] || {};
         const companyTotal = countCompanyContracts(buckets, milestones);
         if (companyTotal === 0) continue;
 
+        const cStyle = COMPANY_STYLES[company.key] || COMPANY_STYLES.NEXOMED;
         let milestoneBlocksHtml = '';
+
         for (const days of milestones) {
             const list = buckets[days] || [];
             if (list.length === 0) continue;
 
-            const rowsHtml = list.map((c) => `
-                <tr style="border-bottom: 1px solid #e5e7eb;">
-                    <td style="padding: 8px 12px; font-weight: 600; color: #0097A7; white-space: nowrap;">${escapeHtml(c.codContrato)}</td>
-                    <td style="padding: 8px 12px; color: #111827;">${escapeHtml(c.orgao)}</td>
-                    <td style="padding: 8px 12px; color: #4b5563; text-align: center;">${escapeHtml(c.uf)}</td>
-                    <td style="padding: 8px 12px; color: #4b5563;">${escapeHtml(c.edital)}</td>
-                    <td style="padding: 8px 12px; color: #4b5563;">${escapeHtml(c.tipoContrato)}</td>
-                    <td style="padding: 8px 12px; color: #111827; font-weight: 600; white-space: nowrap;">${escapeHtml(c.dataTerminoFormatted)}</td>
-                    <td style="padding: 8px 12px; color: #4b5563; text-align: center;">${c.qtdItens}</td>
-                </tr>
-            `).join('');
+            const mStyle = MILESTONE_STYLES[days] || MILESTONE_STYLES[45];
+            const rowsHtml = list
+                .map((c, idx) => {
+                    const rowBg = idx % 2 === 1 ? '#f9fafb' : '#ffffff';
+                    const ufText = c.uf && c.uf !== '-' ? ` <span style="color:#6b7280;font-weight:400;">(${escapeHtml(c.uf)})</span>` : '';
+                    return `
+                        <tr bgcolor="${rowBg}" style="background-color:${rowBg};">
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${cStyle.accent};white-space:nowrap;vertical-align:top;">
+                                ${escapeHtml(c.codContrato)}
+                            </td>
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;color:#111827;line-height:1.4;vertical-align:top;">
+                                ${escapeHtml(c.orgao)}${ufText}
+                            </td>
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;line-height:1.4;vertical-align:top;">
+                                ${escapeHtml(c.edital)}
+                            </td>
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;vertical-align:top;">
+                                ${escapeHtml(c.tipoContrato)}
+                            </td>
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${days === 0 ? '#b91c1c' : '#111827'};white-space:nowrap;text-align:center;vertical-align:top;">
+                                ${escapeHtml(c.dataTerminoFormatted)}
+                            </td>
+                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;text-align:center;vertical-align:top;">
+                                ${c.qtdItens}
+                            </td>
+                        </tr>
+                    `;
+                })
+                .join('');
 
             milestoneBlocksHtml += `
-                <div style="margin: 16px 0 20px 0;">
-                    <h4 style="margin: 0 0 8px 0; font-size: 13px; color: ${days === 0 ? '#b91c1c' : days <= 7 ? '#c2410c' : '#374151'}; text-transform: uppercase;">
-                        ${escapeHtml(getMilestoneLabel(days))} (${list.length})
-                    </h4>
-                    <table style="width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; border: 1px solid #e5e7eb;">
-                        <thead>
-                            <tr style="background-color: #f9fafb; border-bottom: 1px solid #e5e7eb;">
-                                <th style="padding: 8px 12px;">Contrato</th>
-                                <th style="padding: 8px 12px;">Órgão</th>
-                                <th style="padding: 8px 12px; text-align: center;">UF</th>
-                                <th style="padding: 8px 12px;">Edital</th>
-                                <th style="padding: 8px 12px;">Tipo</th>
-                                <th style="padding: 8px 12px;">Término</th>
-                                <th style="padding: 8px 12px; text-align: center;">Itens</th>
-                            </tr>
-                        </thead>
-                        <tbody>${rowsHtml}</tbody>
-                    </table>
-                </div>
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin-bottom:18px;">
+                    <tr>
+                        <td bgcolor="${mStyle.bg}" style="background-color:${mStyle.bg};border-left:4px solid ${mStyle.border};border-top:1px solid #e5e7eb;border-right:1px solid #e5e7eb;padding:10px 14px;">
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                                <tr>
+                                    <td style="font-family:Arial,Helvetica,sans-serif;font-size:13px;font-weight:700;color:${mStyle.text};letter-spacing:0.2px;">
+                                        ${escapeHtml(getMilestoneLabel(days))} &mdash; ${list.length} ${list.length === 1 ? 'contrato' : 'contratos'}
+                                    </td>
+                                    <td align="right" style="font-family:Arial,Helvetica,sans-serif;font-size:10px;font-weight:700;text-align:right;white-space:nowrap;">
+                                        <span style="display:inline-block;background-color:${mStyle.badgeBg};color:${mStyle.badgeText};padding:3px 8px;border-radius:3px;letter-spacing:0.5px;">${mStyle.tag}</span>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td style="padding:0;">
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;">
+                                <thead>
+                                    <tr bgcolor="#f3f4f6" style="background-color:#f3f4f6;">
+                                        <th width="16%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Contrato</th>
+                                        <th width="33%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Órgão / UF</th>
+                                        <th width="18%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Edital</th>
+                                        <th width="13%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Tipo</th>
+                                        <th width="12%" align="center" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Término</th>
+                                        <th width="8%" align="center" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Itens</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${rowsHtml}
+                                </tbody>
+                            </table>
+                        </td>
+                    </tr>
+                </table>
             `;
         }
 
         sectionsHtml += `
-            <div style="margin-top: 24px;">
-                <h2 style="margin: 0 0 12px 0; font-size: 16px; color: #111827; border-bottom: 2px solid #0097A7; padding-bottom: 6px;">
-                    Unidade ${escapeHtml(company.label)} (${companyTotal})
-                </h2>
-                ${milestoneBlocksHtml}
-            </div>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin-top:24px;">
+                <tr>
+                    <td bgcolor="${cStyle.headerBg}" style="background-color:${cStyle.headerBg};border-left:5px solid ${cStyle.accent};padding:12px 16px;">
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                            <tr>
+                                <td style="font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:700;color:#ffffff;letter-spacing:0.3px;">
+                                    ${escapeHtml(company.label)} (${companyTotal})
+                                </td>
+                                <td align="right" style="font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:600;color:#cbd5e1;text-align:right;text-transform:uppercase;letter-spacing:0.5px;">
+                                    Itens Arrematados
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="padding:16px 0 4px 0;">
+                        ${milestoneBlocksHtml}
+                    </td>
+                </tr>
+            </table>
         `;
     }
 
-    return `
-        <div style="font-family: Arial, Helvetica, sans-serif; background-color: #f3f4f6; padding: 24px;">
-            <div style="max-width: 840px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 24px;">
-                <h1 style="margin: 0 0 8px 0; font-size: 20px; color: #111827;">Alerta de Vencimento de Contratos — Itens Arrematados</h1>
-                <p style="margin: 0 0 16px 0; font-size: 14px; color: #4b5563;">
-                    Resumo diário gerado em <strong>${escapeHtml(todayFormatted)}</strong> para contratos com vigência próxima do término.
-                </p>
-                ${sectionsHtml}
-                <p style="margin: 24px 0 0 0; font-size: 12px; color: #6b7280;">
-                    Mensagem automática do HUB Nexomed. Por favor, não responda.
-                </p>
-            </div>
-        </div>
-    `;
+    return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" lang="pt-BR">
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aviso de Vencimento de Contratos — Hub Nexomed</title>
+    <!--[if gte mso 9]>
+    <xml>
+        <o:OfficeDocumentSettings>
+            <o:AllowPNG/>
+            <o:PixelsPerInch>96</o:PixelsPerInch>
+        </o:OfficeDocumentSettings>
+    </xml>
+    <![endif]-->
+</head>
+<body style="margin:0;padding:0;background-color:#f3f4f6;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
+    <!-- Preheader invisivel para previa no Outlook e Gmail -->
+    <div style="display:none;max-height:0;overflow:hidden;font-size:1px;line-height:1px;color:#f3f4f6;opacity:0;">
+        Aviso de vencimento de contratos (${totalContracts} contrato(s))${companiesSummaryText ? ` &mdash; ${escapeHtml(companiesSummaryText)}` : ''} &mdash; Relatório diário de ${escapeHtml(todayFormatted)}.
+    </div>
+
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f3f4f6" style="width:100%;background-color:#f3f4f6;border-collapse:collapse;">
+        <tr>
+            <td align="center" style="padding:28px 14px;">
+                <!--[if (gte mso 9)|(IE)]>
+                <table role="presentation" width="780" align="center" cellpadding="0" cellspacing="0" border="0" style="width:780px;">
+                <tr>
+                <td>
+                <![endif]-->
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:780px;background-color:#ffffff;border:1px solid #e5e7eb;border-collapse:collapse;">
+
+                    <!-- Header Corporativo HUB Nexomed -->
+                    <tr>
+                        <td bgcolor="#111827" align="center" style="background-color:#111827;padding:24px 32px;border-bottom:4px solid #0097A7;text-align:center;">
+                            <img src="${logoUrl}" alt="Nexomed" height="32" style="height:32px;width:auto;display:inline-block;border:0;outline:none;text-decoration:none;" />
+                        </td>
+                    </tr>
+
+                    <!-- Corpo Principal -->
+                    <tr>
+                        <td style="padding:32px 32px 24px 32px;font-family:Arial,Helvetica,sans-serif;color:#111827;">
+
+                            <!-- Titulo e Data -->
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                                <tr>
+                                    <td style="padding-bottom:6px;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#0097A7;text-transform:uppercase;letter-spacing:1px;">
+                                        Hub Nexomed &bull; Itens Arrematados
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="padding-bottom:6px;font-family:Arial,Helvetica,sans-serif;font-size:22px;font-weight:700;color:#111827;line-height:1.3;">
+                                        Aviso de Vencimento de Contratos
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="padding-bottom:20px;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#6b7280;">
+                                        Monitoramento diário de vigência &bull; Referência: <strong style="color:#374151;">${escapeHtml(todayFormatted)}</strong>
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <!-- Texto Introdutorio -->
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                                <tr>
+                                    <td style="padding-bottom:14px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#374151;">
+                                        Olá, equipe,
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="padding-bottom:18px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#374151;">
+                                        Informamos que os contratos listados abaixo estão próximos da data de término de sua vigência. Pedimos a gentileza de avaliarem as providências necessárias junto às áreas responsáveis:
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <!-- Checklist de Providencias Recomendadas -->
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="width:100%;background-color:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid #0097A7;border-collapse:collapse;margin-bottom:22px;">
+                                <tr>
+                                    <td style="padding:14px 16px 6px 16px;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:0.5px;">
+                                        Pontos de atenção recomendados
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="padding:4px 16px 14px 16px;">
+                                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                                            <tr>
+                                                <td width="50%" valign="top" style="padding:3px 10px 3px 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.5;color:#334155;">
+                                                    &bull; Renovação ou aditivo contratual<br />
+                                                    &bull; Reajuste de preço<br />
+                                                    &bull; Cobrança de empenhos / AF
+                                                </td>
+                                                <td width="50%" valign="top" style="padding:3px 0 3px 10px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.5;color:#334155;">
+                                                    &bull; Faturamentos pendentes e notas em atraso<br />
+                                                    &bull; Recolhimento de materiais em comodato / consignado<br />
+                                                    &bull; Encerramento do vínculo contratual
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <!-- Faixa de Resumo KPI (Outlook-safe table) -->
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin-bottom:8px;">
+                                <tr>
+                                    ${kpiCellsHtml}
+                                </tr>
+                            </table>
+
+                            <!-- Blocos por Empresa e Faixas de Vencimento -->
+                            ${sectionsHtml}
+
+                            <!-- Observacao Final e Assinatura -->
+                            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;border-top:1px solid #e5e7eb;margin-top:20px;">
+                                <tr>
+                                    <td style="padding-top:18px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.6;color:#4b5563;">
+                                        Este aviso tem como objetivo apoiar o acompanhamento contínuo dos prazos contratuais. Mesmo que já exista alguma tratativa em andamento, mantenha o acompanhamento e o status atualizados junto às áreas responsáveis até a conclusão de todas as pendências.
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td style="padding-top:16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#111827;">
+                                        Atenciosamente,<br />
+                                        <strong style="color:#00838F;">Hub Nexomed</strong>
+                                    </td>
+                                </tr>
+                            </table>
+
+                        </td>
+                    </tr>
+
+                    <!-- Rodape Corporativo -->
+                    <tr>
+                        <td bgcolor="#f9fafb" align="center" style="background-color:#f9fafb;padding:20px 32px;border-top:1px solid #e5e7eb;text-align:center;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.5;color:#6b7280;">
+                            &copy; ${year} Nexomed. Todos os direitos reservados.<br />
+                            Esta é uma mensagem automática gerada pelo Hub Nexomed. Por favor, não responda a este e-mail.
+                        </td>
+                    </tr>
+
+                </table>
+                <!--[if (gte mso 9)|(IE)]>
+                </td>
+                </tr>
+                </table>
+                <![endif]-->
+            </td>
+        </tr>
+    </table>
+</body>
+</html>`;
 }
 
 async function getAuthorizedRecipients(pool = pgPool) {
@@ -539,7 +867,7 @@ async function runItensArrematadosCronLogic(options = {}) {
         const mailOptions = {
             from: '"HUB - Nexomed" <hub@nexomed.com.br>',
             to: recipientsToSend,
-            subject: `Alerta de Vencimento de Contratos - Itens Arrematados (${todayParts.formatted})`,
+            subject: buildEmailSubject(groupedByCompany, todayParts.formatted, milestones),
             html: emailHtml
         };
         await transporter.sendMail(mailOptions);
@@ -591,6 +919,7 @@ module.exports = {
     groupExpiringContracts,
     getMilestoneLabel,
     buildNotificationMessage,
+    buildEmailSubject,
     buildEmailHtml,
     getAuthorizedRecipients,
     runItensArrematadosCronLogic,
