@@ -8,6 +8,7 @@ const {
     diffCalendarDays,
     groupExpiringContracts,
     buildNotificationMessage,
+    buildEmailSubject,
     buildEmailHtml
 } = require('../../app/services/cron_itens_arrematados');
 
@@ -149,6 +150,7 @@ test('buildNotificationMessage e buildEmailHtml ordenam por urgencia, separam em
     assert.ok(msg.includes('&lt;script&gt;xss&lt;/script&gt;'));
 
     const html = buildEmailHtml(grouped, '01/06/2026');
+    assert.equal(buildEmailSubject(grouped, '01/06/2026'), 'Alerta de Vencimento de Contratos');
     assert.ok(html.includes('Nexomed (2)'));
     assert.ok(html.includes('BML (2)'));
     assert.ok(!html.includes('Unidade Nexomed'));

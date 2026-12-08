@@ -15,19 +15,21 @@ const COMPANIES = Object.freeze([
     { key: 'BML', label: 'BML', table: 'itens_arrematados."IA_BML"' }
 ]);
 
-const defaultTransporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'sh-pro76.hostgator.com.br',
-    port: Number(process.env.SMTP_PORT) || 465,
-    secure: true,
-    auth: {
-        user: process.env.SMTP_USER || 'hub@nexomed.com.br',
-        pass: process.env.SMTP_PASSWORD
-    },
-    name: 'nexomed.com.br',
-    tls: {
-        rejectUnauthorized: false
-    }
-});
+function createDefaultTransporter() {
+    return nodemailer.createTransport({
+        host: process.env.SMTP_HOST || 'sh-pro76.hostgator.com.br',
+        port: Number(process.env.SMTP_PORT) || 465,
+        secure: true,
+        auth: {
+            user: process.env.SMTP_USER || 'hub@nexomed.com.br',
+            pass: process.env.SMTP_PASSWORD
+        },
+        name: 'nexomed.com.br',
+        tls: {
+            rejectUnauthorized: false
+        }
+    });
+}
 
 function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -315,17 +317,46 @@ const COMPANY_STYLES = Object.freeze({
     BML: { accent: '#2563eb', headerBg: '#1e293b', badgeBg: '#dbeafe', badgeText: '#1e40af' }
 });
 
-function buildEmailSubject(groupedByCompany, todayFormatted, milestones = MILESTONES) {
-    const total = COMPANIES.reduce(
-        (sum, company) => sum + countCompanyContracts(groupedByCompany[company.key], milestones),
-        0
-    );
-    const dueToday = COMPANIES.reduce(
-        (sum, company) => sum + (groupedByCompany[company.key]?.[0]?.length || 0),
-        0
-    );
-    const todaySuffix = dueToday > 0 ? ` — ${dueToday} vence(m) HOJE` : '';
-    return `⚠️ Alerta de Vencimento de Contratos (${total}) - Itens Arrematados (${todayFormatted})${todaySuffix}`;
+function buildEmailSubject() {
+    return 'Alerta de Vencimento de Contratos';
+}
+
+function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONES) {
+    const lines = [
+        `HUB NEXOMED - Aviso de Vencimento de Contratos (Itens Arrematados)`,
+        `Referência: ${todayFormatted}`,
+        '',
+        'Olá, equipe,',
+        'Informamos que os contratos listados abaixo estão próximos da data de término de sua vigência.',
+        'Pontos de atenção: renovação ou aditivo contratual, reajuste de preço, cobrança de empenhos/AF, faturamentos pendentes e notas em atraso, recolhimento de materiais em comodato/consignado ou encerramento do vínculo contratual.',
+        ''
+    ];
+
+    for (const company of COMPANIES) {
+        const buckets = groupedByCompany[company.key] || {};
+        const companyTotal = countCompanyContracts(buckets, milestones);
+        if (companyTotal === 0) continue;
+
+        lines.push(`=== ${company.label.toUpperCase()} (${companyTotal}) ===`);
+        for (const days of milestones) {
+            const list = buckets[days] || [];
+            if (list.length === 0) continue;
+
+            lines.push(`${getMilestoneLabel(days)} (${list.length}):`);
+            for (const c of list) {
+                const ufSuffix = c.uf && c.uf !== '-' ? ` (${c.uf})` : '';
+                lines.push(
+                    `  - ${c.codContrato} | ${c.orgao}${ufSuffix} | Edital: ${c.edital} | Tipo: ${c.tipoContrato} | Término: ${c.dataTerminoFormatted} | Itens: ${c.qtdItens}`
+                );
+            }
+        }
+        lines.push('');
+    }
+
+    lines.push('Este aviso tem como objetivo apoiar o acompanhamento contínuo dos prazos contratuais.');
+    lines.push('Atenciosamente,');
+    lines.push('Hub Nexomed');
+    return lines.join('\n');
 }
 
 /**
@@ -697,15 +728,16 @@ async function getAuthorizedRecipients(pool = pgPool) {
 
 async function runItensArrematadosCronLogic(options = {}) {
     const pool = options.pool || pgPool;
-    const transporter = options.transporter || defaultTransporter;
+    const transporter = options.transporter || createDefaultTransporter();
     const force = Boolean(options.force);
     const dryRun = Boolean(options.dryRun);
+    const testEmail = typeof options.testEmail === 'string' && options.testEmail.trim() ? options.testEmail.trim() : null;
     const milestones = options.milestones || MILESTONES;
     const todayParts = getTodayInSaoPaulo(options.referenceDate || new Date());
     // notifications.action tem limite VARCHAR(20): 'VENC_YYYY-MM-DD' = 15 chars
     const actionId = `VENC_${todayParts.iso}`;
 
-    if (!force && !dryRun) {
+    if (!force && !dryRun && !testEmail) {
         const alreadySent = await pool.query(
             `SELECT id FROM notifications WHERE module = $1 AND action = $2 LIMIT 1`,
             [MODULE_NAME, actionId]
@@ -778,6 +810,7 @@ async function runItensArrematadosCronLogic(options = {}) {
 
     const notificationMsg = buildNotificationMessage(groupedByCompany, todayParts.formatted, milestones);
     const emailHtml = buildEmailHtml(groupedByCompany, todayParts.formatted, milestones);
+    const emailText = buildEmailText(groupedByCompany, todayParts.formatted, milestones);
     const authorizedRecipients = await getAuthorizedRecipients(pool);
 
     if (dryRun) {
@@ -797,60 +830,69 @@ async function runItensArrematadosCronLogic(options = {}) {
         };
     }
 
-    // Persistencia atomica da notificacao + pg_notify para atualizar o sininho no Web Dyno via SSE
-    const client = await pool.connect();
+    // Em modo --test-email nao grava notificacao no banco para nao poluir o sininho de producao
     let inserted = false;
-    try {
-        await client.query('BEGIN');
-        if (force) {
-            await client.query(
-                `DELETE FROM notifications WHERE module = $1 AND action = $2`,
-                [MODULE_NAME, actionId]
-            );
-        } else {
-            const exists = await client.query(
-                `SELECT id FROM notifications WHERE module = $1 AND action = $2 LIMIT 1`,
-                [MODULE_NAME, actionId]
-            );
-            if (exists.rows.length > 0) {
-                await client.query('ROLLBACK');
-                return {
-                    dateIso: todayParts.iso,
-                    actionId,
-                    skipped: true,
-                    reason: 'already_ran_today',
-                    totalContracts,
-                    notified: false,
-                    emailed: false,
-                    recipients: []
-                };
+    if (!testEmail) {
+        // Persistencia atomica da notificacao + pg_notify para atualizar o sininho no Web Dyno via SSE
+        const client = await pool.connect();
+        try {
+            await client.query('BEGIN');
+            if (force) {
+                await client.query(
+                    `DELETE FROM notifications WHERE module = $1 AND action = $2`,
+                    [MODULE_NAME, actionId]
+                );
+            } else {
+                const exists = await client.query(
+                    `SELECT id FROM notifications WHERE module = $1 AND action = $2 LIMIT 1`,
+                    [MODULE_NAME, actionId]
+                );
+                if (exists.rows.length > 0) {
+                    await client.query('ROLLBACK');
+                    return {
+                        dateIso: todayParts.iso,
+                        actionId,
+                        skipped: true,
+                        reason: 'already_ran_today',
+                        totalContracts,
+                        notified: false,
+                        emailed: false,
+                        recipients: []
+                    };
+                }
             }
+
+            await client.query(
+                `INSERT INTO notifications (module, action, message, created_by) VALUES ($1, $2, $3, NULL)`,
+                [MODULE_NAME, actionId, notificationMsg]
+            );
+            await client.query(`SELECT pg_notify($1, 'refresh')`, [NOTIFICATION_CHANNEL]);
+            await client.query('COMMIT');
+            inserted = true;
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
         }
 
-        await client.query(
-            `INSERT INTO notifications (module, action, message, created_by) VALUES ($1, $2, $3, NULL)`,
-            [MODULE_NAME, actionId, notificationMsg]
-        );
-        await client.query(`SELECT pg_notify($1, 'refresh')`, [NOTIFICATION_CHANNEL]);
-        await client.query('COMMIT');
-        inserted = true;
-    } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-    } finally {
-        client.release();
-    }
-
-    if (inserted) {
-        eventBus.emit('refresh');
-        console.log(`[Itens Arrematados Cron] Notificação interna gravada (${actionId}) para ${totalContracts} contrato(s).`);
+        if (inserted) {
+            eventBus.emit('refresh');
+            console.log(`[Itens Arrematados Cron] Notificação interna gravada (${actionId}) para ${totalContracts} contrato(s).`);
+        }
     }
 
     // Resolucao segura de destinatarios de e-mail por ambiente
     const isProductionOrE2E = process.env.NODE_ENV === 'production' || process.env.HUB_E2E === '1';
     let recipientsToSend = [];
 
-    if (isProductionOrE2E) {
+    if (testEmail) {
+        recipientsToSend = testEmail
+            .split(',')
+            .map((e) => e.trim())
+            .filter(Boolean);
+        console.log(`[Itens Arrematados Cron][TEST-EMAIL] Modo validação: enviando exclusivamente para ${recipientsToSend.join(', ')} (sininho não alterado).`);
+    } else if (isProductionOrE2E) {
         recipientsToSend = authorizedRecipients;
     } else if (process.env.ALERTAS_IA_TEST_EMAIL && process.env.ALERTAS_IA_TEST_EMAIL.trim()) {
         recipientsToSend = process.env.ALERTAS_IA_TEST_EMAIL
@@ -863,16 +905,22 @@ async function runItensArrematadosCronLogic(options = {}) {
     }
 
     let emailed = false;
+    let mailInfo = null;
     if (recipientsToSend.length > 0) {
         const mailOptions = {
             from: '"HUB - Nexomed" <hub@nexomed.com.br>',
             to: recipientsToSend,
             subject: buildEmailSubject(groupedByCompany, todayParts.formatted, milestones),
+            text: emailText,
             html: emailHtml
         };
-        await transporter.sendMail(mailOptions);
-        emailed = true;
-        console.log(`[Itens Arrematados Cron] E-mail enviado com sucesso para ${recipientsToSend.length} destinatário(s).`);
+        mailInfo = await transporter.sendMail(mailOptions);
+        const acceptedCount = Array.isArray(mailInfo?.accepted) ? mailInfo.accepted.length : recipientsToSend.length;
+        const rejectedCount = Array.isArray(mailInfo?.rejected) ? mailInfo.rejected.length : 0;
+        emailed = acceptedCount > 0;
+        console.log(
+            `[Itens Arrematados Cron] Resposta SMTP: messageId=${mailInfo?.messageId || '-'}, aceitos=${acceptedCount}, rejeitados=${rejectedCount}, resposta="${mailInfo?.response || '-'}".`
+        );
     } else if (isProductionOrE2E) {
         console.log('[Itens Arrematados Cron] Nenhum usuário ativo com permissão alertas_contratos_itens_arrematados para receber e-mail.');
     }
@@ -885,6 +933,7 @@ async function runItensArrematadosCronLogic(options = {}) {
         groupedByCompany,
         notified: inserted,
         emailed,
+        mailInfo,
         recipients: recipientsToSend
     };
 }
@@ -920,6 +969,7 @@ module.exports = {
     getMilestoneLabel,
     buildNotificationMessage,
     buildEmailSubject,
+    buildEmailText,
     buildEmailHtml,
     getAuthorizedRecipients,
     runItensArrematadosCronLogic,

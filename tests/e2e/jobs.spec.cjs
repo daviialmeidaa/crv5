@@ -170,7 +170,7 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
             .split('\n')
             .filter(Boolean)
             .map((line) => JSON.parse(line))
-            .filter((mail) => mail.subject?.includes('Itens Arrematados'));
+            .filter((mail) => mail.subject === 'Alerta de Vencimento de Contratos');
 
     const beforeEmailsCount = readAlertEmails().length;
 
