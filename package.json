@@ -11,6 +11,7 @@
     "scheduler:agenda": "node app/scripts/run_cron_agenda_standalone.js",
     "scheduler:cobranca": "node app/scripts/run_cron_cobranca_standalone.js",
     "scheduler:agenda:friday": "node app/scripts/run_cron_agenda_friday.js",
+    "scheduler:itens_arrematados": "node app/scripts/run_cron_itens_arrematados_standalone.js",
     "postinstall": "node scripts/patch-node-sped-pdf.js",
     "patch-pdf": "node scripts/patch-node-sped-pdf.js"
   },
