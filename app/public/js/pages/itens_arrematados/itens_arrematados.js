@@ -39,6 +39,7 @@ const IA = (() => {
     };
 
     let currentTab = 'NEXOMED';
+    let pendingDeepLinkContract = '';
 
     // ==========================================
     // 3. Helpers e Permissões
@@ -169,6 +170,7 @@ const IA = (() => {
             state.filters = {};
             state.pagination.current = 1;
             processData();
+            handlePendingDeepLink();
         } catch (error) {
             console.error('Erro ao carregar dados:', error);
             showToast('Erro ao carregar dados do servidor', 'error');
@@ -236,7 +238,8 @@ const IA = (() => {
         document.getElementById('formChave').value = '';
         document.getElementById('produtosContainer').innerHTML = '';
 
-        title.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-nexo-500 mr-2 inline-block" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg> Contrato: ${contratoConcat}`;
+        const safeContratoTitle = HubDataGrid.components.values.escape(contratoConcat);
+        title.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-nexo-500 mr-2 inline-block" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg> Contrato: ${safeContratoTitle}`;
         if (deleteBtn) deleteBtn.classList.add('hidden');
         document.getElementById('btnAddProduto').classList.remove('hidden');
 
@@ -765,16 +768,44 @@ const IA = (() => {
     function deleteFromModal() { if (editingChave) requestDelete(editingChave); }
 
     // ==========================================
-    // 13. Tab Switching
+    // 13. Tab Switching & Deep-link de Contrato
     // ==========================================
-    function switchTab(tab) {
+    function applyTabVisual(tab) {
         currentTab = tab;
         const tN = document.getElementById('tabNexomed'), tB = document.getElementById('tabBml');
         const ac = 'bg-white dark:bg-steel-600 text-steel-800 dark:text-white shadow-sm';
         const ic = 'text-steel-500 dark:text-steel-400 hover:text-steel-700 dark:hover:text-gray-200';
         tN.className = `px-4 py-1.5 text-xs font-semibold rounded-md transition-all ${tab === 'NEXOMED' ? ac : ic}`;
         tB.className = `px-4 py-1.5 text-xs font-semibold rounded-md transition-all ${tab === 'BML' ? ac : ic}`;
+    }
+
+    function switchTab(tab) {
+        applyTabVisual(tab);
         fetchData();
+    }
+
+    function handlePendingDeepLink() {
+        if (!pendingDeepLinkContract) return;
+        const requested = pendingDeepLinkContract;
+        pendingDeepLinkContract = '';
+
+        // Limpa query params para que F5 não reabra o modal
+        if (window.location.search) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+
+        const targetUpper = requested.toUpperCase();
+        const matched = state.rawData.find(
+            (r) =>
+                String(r.COD_CONTRATO_CONCAT || '').trim().toUpperCase() === targetUpper ||
+                String(r.COD_CONTRATO || '').trim().toUpperCase() === targetUpper
+        );
+
+        if (matched && matched.COD_CONTRATO_CONCAT) {
+            openContratoModal(matched.COD_CONTRATO_CONCAT);
+        } else {
+            showToast(`Contrato "${requested}" não encontrado na aba ${currentTab}.`, 'warning');
+        }
     }
 
     // ==========================================
@@ -885,6 +916,19 @@ const IA = (() => {
 
         // Botão Adicionar Produto
         document.getElementById('btnAddProduto').addEventListener('click', () => addProdutoBox());
+
+        // Deep-link vindo do e-mail de alerta (?participante=NEXOMED|BML&contrato=BIO857)
+        const urlParams = new URLSearchParams(window.location.search);
+        const paramPart = (urlParams.get('participante') || '').trim().toUpperCase();
+        const paramContrato = (urlParams.get('contrato') || '').trim();
+        if (paramPart === 'BML' || paramPart === 'BML HOSPITALAR') {
+            applyTabVisual('BML');
+        } else if (paramPart === 'NEXOMED') {
+            applyTabVisual('NEXOMED');
+        }
+        if (paramContrato) {
+            pendingDeepLinkContract = paramContrato;
+        }
 
         fetchData();
 

@@ -77,9 +77,10 @@ test('Job Cobranca: busca agendamento com joins e persiste notificacao do usuari
     expect(emails.some((mail) => mail.html?.includes('QA-JOB-COBRANCA'))).toBe(true);
 });
 
-test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/1/7/15/30/45/60), respeita RBAC e idempotencia', async ({
+test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/1/7/15/30/45/60), respeita RBAC, links condicionais e idempotencia', async ({
     db,
-    request
+    request,
+    page
 }) => {
     const bcrypt = require('bcryptjs');
     const { getTodayInSaoPaulo } = require('../../app/services/cron_itens_arrematados');
@@ -197,20 +198,33 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
     expect(notifMsg).not.toContain('QA-VENC-BML-CANC');
 
     const alertEmails = readAlertEmails();
-    expect(alertEmails.length).toBe(beforeEmailsCount + 1); // Apenas 1 envio mesmo rodando 2x
-    const mail = alertEmails[alertEmails.length - 1];
+    // 2 lotes no primeiro disparo (com links para canViewLC=true; sem links para canViewLC=false) e 0 no segundo (idempotencia)
+    expect(alertEmails.length).toBe(beforeEmailsCount + 2);
+    const batchEmails = alertEmails.slice(-2);
+    const mailWithLinks = batchEmails.find((m) => m.html.includes('<a '));
+    const mailWithoutLinks = batchEmails.find((m) => !m.html.includes('<a '));
+    expect(mailWithLinks).toBeTruthy();
+    expect(mailWithoutLinks).toBeTruthy();
 
-    // Destinatarios RBAC: ADMIN (automatico) + LC3 ativo + OPME_ALERT ativo
-    expect(mail.to).toContain('admin@example.invalid');
-    expect(mail.to).toContain('lc3.alerta@example.invalid');
-    expect(mail.to).toContain('opme.alerta@example.invalid');
-    expect(mail.to).not.toContain('lc1.sem@example.invalid');
-    expect(mail.to).not.toContain('lc3.inativo@example.invalid');
-    expect(mail.to).not.toContain('lc3.first@example.invalid');
-    expect(mail.to).not.toContain('reader@example.invalid');
+    // Lote COM links: apenas usuarios ativos com canViewLC (ADMIN + LC3)
+    expect(mailWithLinks.to).toContain('admin@example.invalid');
+    expect(mailWithLinks.to).toContain('lc3.alerta@example.invalid');
+    expect(mailWithLinks.to).not.toContain('opme.alerta@example.invalid');
+    expect(mailWithLinks.to).not.toContain('lc1.sem@example.invalid');
+    expect(mailWithLinks.to).not.toContain('lc3.inativo@example.invalid');
+    expect(mailWithLinks.to).not.toContain('lc3.first@example.invalid');
+    expect(mailWithLinks.to).not.toContain('reader@example.invalid');
+    expect(mailWithLinks.html).toContain('/itens_arrematados?participante=NEXOMED&amp;contrato=QA-VENC-BIO857');
+    expect(mailWithLinks.html).toContain('/itens_arrematados?participante=BML&amp;contrato=QA-VENC-BML60');
+
+    // Lote SEM links: usuarios ativos com alerta, mas SEM canViewLC (OPME_ALERT)
+    expect(mailWithoutLinks.to).toEqual(['opme.alerta@example.invalid']);
+    expect(mailWithoutLinks.html).not.toContain('/itens_arrematados?');
+    expect(mailWithoutLinks.html).toContain('QA-VENC-BIO857');
 
     // Blocos separados por empresa e ordenados por urgencia
-    expect(mail.html.match(/QA-VENC-BIO857/g)?.length).toBe(1);
+    const mail = mailWithLinks;
+    expect(mail.html.match(/>QA-VENC-BIO857</g)?.length).toBe(1);
     expect(mail.html).toContain('Nexomed (4)');
     expect(mail.html).toContain('BML (3)');
     expect(mail.html).not.toContain('Unidade Nexomed');
@@ -223,6 +237,27 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
     expect(mail.html).toContain('Classificação');
     expect(mail.html).toContain('OPME');
     expect(mail.html).not.toContain('QA-VENC-BML61');
+
+    // Fluxo no navegador: sem sessao -> clique no deep-link -> login -> aba BML -> modal do contrato aberto
+    await page.goto('/itens_arrematados?participante=BML&contrato=QA-VENC-BML60');
+    await expect(page).toHaveURL(/\/\?redirect=/);
+    await page.locator('#email').fill('lc3.alerta@example.invalid');
+    await page.locator('#password').fill(runtime.password);
+    await page.locator('#submitBtn').click();
+    await expect(page).toHaveURL(/\/itens_arrematados/);
+    await expect(page.locator('#itemModal')).toBeVisible();
+    await expect(page.locator('#modalTitle')).toContainText('QA-VENC-BML60');
+
+    // Verifica bloqueio de Open Redirect no login
+    await page.evaluate(() => {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+    });
+    await page.goto('/?redirect=https://evil.example/phish');
+    await page.locator('#email').fill('lc3.alerta@example.invalid');
+    await page.locator('#password').fill(runtime.password);
+    await page.locator('#submitBtn').click();
+    await expect(page).toHaveURL(/\/dashboard$/);
 
     // Verifica isolamento no sininho via /api/notifications
     const lc3Headers = await auth(request, 'lc3.alerta@example.invalid');
@@ -252,11 +287,11 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
     expect(adminNotifsAfter.some((n) => n.module === 'ITENS_ARREMATADOS_VENCIMENTO')).toBe(false);
 
     run('itens_arrematados', ['--force']);
-    const afterForceEmails = readAlertEmails();
-    const lastMail = afterForceEmails[afterForceEmails.length - 1];
-    expect(lastMail.to).not.toContain('admin@example.invalid');
-    expect(lastMail.to).toContain('lc3.alerta@example.invalid');
-    expect(lastMail.to).toContain('opme.alerta@example.invalid');
+    const afterForceEmails = readAlertEmails().slice(-2);
+    const allAfterForceRecipients = afterForceEmails.flatMap((m) => m.to);
+    expect(allAfterForceRecipients).not.toContain('admin@example.invalid');
+    expect(allAfterForceRecipients).toContain('lc3.alerta@example.invalid');
+    expect(allAfterForceRecipients).toContain('opme.alerta@example.invalid');
 
     // Reativa ADMIN ao final para nao afetar outros testes
     const reenableAdmin = await request.post('/api/perfis', {

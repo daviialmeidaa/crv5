@@ -1,6 +1,26 @@
 document.addEventListener('DOMContentLoaded', () => {
-    // Verificar se há solicitação de logout forçado (ex: clique no link do email)
     const urlParams = new URLSearchParams(window.location.search);
+
+    // Sanitiza o destino de redirecionamento pos-login (previne Open Redirect)
+    function getSafeRedirectTarget(raw) {
+        if (!raw || typeof raw !== 'string') return null;
+        const trimmed = raw.trim();
+        if (!trimmed.startsWith('/') || trimmed.startsWith('//') || /[\\\r\n]/.test(trimmed)) {
+            return null;
+        }
+        try {
+            const parsed = new URL(trimmed, window.location.origin);
+            if (parsed.origin !== window.location.origin) return null;
+            if (['/', '/login', '/403', '/primeiro_acesso'].includes(parsed.pathname)) return null;
+            return parsed.pathname + parsed.search + parsed.hash;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    const redirectTarget = getSafeRedirectTarget(urlParams.get('redirect'));
+
+    // Verificar se há solicitação de logout forçado (ex: clique no link do email)
     if (urlParams.get('force_logout') === '1') {
         localStorage.removeItem('token');
         localStorage.removeItem('user');
@@ -15,13 +35,16 @@ document.addEventListener('DOMContentLoaded', () => {
             errorText.textContent = 'Sua sessão expirou. Por favor, faça login novamente.';
             errorMessage.classList.remove('hidden');
         }
-        window.history.replaceState({}, document.title, window.location.pathname);
+        const cleanUrl = redirectTarget
+            ? `${window.location.pathname}?redirect=${encodeURIComponent(redirectTarget)}`
+            : window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
     }
 
-    // Se o usuário já estiver logado, redirecionar para o dashboard
+    // Se o usuário já estiver logado, redirecionar para o destino ou dashboard
     const token = localStorage.getItem('token');
     if (token) {
-        window.location.href = '/dashboard';
+        window.location.href = redirectTarget || '/dashboard';
         return;
     }
 
@@ -78,11 +101,11 @@ document.addEventListener('DOMContentLoaded', () => {
             localStorage.setItem('token', data.token);
             localStorage.setItem('user', JSON.stringify(data.user));
 
-            // Redirecionar para o painel principal ou para o primeiro acesso
+            // Redirecionar para o primeiro acesso, destino solicitado ou painel principal
             if (data.user.first_access) {
                 window.location.href = '/primeiro_acesso';
             } else {
-                window.location.href = '/dashboard';
+                window.location.href = redirectTarget || '/dashboard';
             }
 
         } catch (error) {

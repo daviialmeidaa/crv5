@@ -5,6 +5,7 @@ const { runItensArrematadosCronLogic } = require('../services/cron_itens_arremat
 const rawArgs = process.argv.slice(2);
 const dryRun = rawArgs.includes('--dry-run');
 const force = rawArgs.includes('--force');
+const includeContractLinks = !rawArgs.includes('--no-links');
 
 const getArgValue = (prefix) => {
     const entry = rawArgs.find((a) => a.startsWith(prefix));
@@ -28,7 +29,7 @@ console.log(
 );
 
 // Roda diariamente (Seg-Dom) às 08:00 BRT (11:00 UTC no Heroku Scheduler).
-runItensArrematadosCronLogic({ dryRun, force, testEmail, referenceDate })
+runItensArrematadosCronLogic({ dryRun, force, testEmail, referenceDate, includeContractLinks })
     .then((result) => {
         console.log(
             `[Heroku Scheduler] Concluído: data=${result.dateIso}, contratos=${result.totalContracts}, notificado=${result.notified}, email=${result.emailed}, ignorado=${result.skipped}.`

@@ -8,7 +8,9 @@ const {
     diffCalendarDays,
     groupExpiringContracts,
     buildNotificationMessage,
+    buildContractUrl,
     buildEmailSubject,
+    buildEmailText,
     buildEmailHtml,
     buildMailOptions
 } = require('../../app/services/cron_itens_arrematados');
@@ -189,11 +191,21 @@ test('buildNotificationMessage e buildEmailHtml ordenam por urgencia, separam em
     assert.ok(!html.includes('Equipe HUB Nexomed'));
     assert.ok(html.includes('Hub Nexomed'));
 
-    const mail1 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026' });
-    const mail2 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026' });
+    const mail1 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026', includeContractLinks: true });
+    const mail2 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026', includeContractLinks: false });
     assert.equal(mail1.subject, 'Alerta de Vencimento de Contratos');
     assert.ok(mail1.headers['X-Entity-Ref-ID']);
     assert.notEqual(mail1.headers['X-Entity-Ref-ID'], mail2.headers['X-Entity-Ref-ID']);
+    assert.ok(mail1.html.includes('/itens_arrematados?participante=NEXOMED&amp;contrato=BIO1D'));
+    assert.ok(mail1.html.includes('/itens_arrematados?participante=BML&amp;contrato=BML60'));
+    assert.ok(mail1.text.includes('/itens_arrematados?participante=BML&contrato=BML60'));
+    assert.ok(!mail2.html.includes('<a '));
+    assert.ok(!mail2.html.includes('/itens_arrematados?'));
+    assert.ok(!mail2.text.includes('/itens_arrematados?'));
+    assert.equal(buildContractUrl('NEXOMED', 'BIO857', 'https://hub.nexomed.com.br'), 'https://hub.nexomed.com.br/itens_arrematados?participante=NEXOMED&contrato=BIO857');
+    assert.equal(buildContractUrl('BML', 'BML402', 'https://hub.nexomed.com.br'), 'https://hub.nexomed.com.br/itens_arrematados?participante=BML&contrato=BML402');
+    assert.equal(buildContractUrl('NEXOMED', '-'), null);
+    assert.equal(buildEmailText(grouped, '01/06/2026').includes('/itens_arrematados?'), false);
 });
 
 test('buildEmailHtml omite completamente empresa sem contratos (tabela, KPI e preheader)', () => {

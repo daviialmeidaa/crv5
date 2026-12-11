@@ -1,10 +1,23 @@
 (function() {
+    function buildLoginUrl(sessionExpired = false) {
+        const params = new URLSearchParams();
+        if (sessionExpired) params.set('session_expired', '1');
+        const path = window.location.pathname || '';
+        const target = path + (window.location.search || '') + (window.location.hash || '');
+        const blocked = ['/', '/login', '/403', '/primeiro_acesso'];
+        if (path.startsWith('/') && !path.startsWith('//') && !blocked.includes(path)) {
+            params.set('redirect', target);
+        }
+        const qs = params.toString();
+        return qs ? `/?${qs}` : '/';
+    }
+
     const token = localStorage.getItem('token');
     const userStr = localStorage.getItem('user');
 
-    // Se não estiver logado, redireciona para a tela de login imediatamente
+    // Se não estiver logado, redireciona para a tela de login preservando o destino
     if (!token || !userStr) {
-        window.location.replace('/');
+        window.location.replace(buildLoginUrl(false));
         return;
     }
 
@@ -12,7 +25,7 @@
     try {
         user = JSON.parse(userStr);
     } catch(e) {
-        window.location.replace('/');
+        window.location.replace(buildLoginUrl(false));
         return;
     }
 
@@ -37,7 +50,7 @@
             // Token expirado
             localStorage.removeItem('token');
             localStorage.removeItem('user');
-            window.location.replace('/?session_expired=1');
+            window.location.replace(buildLoginUrl(true));
             return;
         }
     }
@@ -50,7 +63,7 @@
         if (response.status === 401) {
             localStorage.removeItem('token');
             localStorage.removeItem('user');
-            window.location.replace('/?session_expired=1');
+            window.location.replace(buildLoginUrl(true));
         }
         return response;
     };

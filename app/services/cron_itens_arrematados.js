@@ -336,13 +336,32 @@ const COMPANY_STYLES = Object.freeze({
     BML: { accent: '#2563eb', headerBg: '#1e293b', badgeBg: '#dbeafe', badgeText: '#1e40af' }
 });
 
-function buildMailOptions({ to, groupedByCompany, todayFormatted, milestones = MILESTONES, text, html }) {
+function getHubPublicUrl() {
+    return (process.env.HUB_PUBLIC_URL || 'https://hub.nexomed.com.br').replace(/\/+$/, '');
+}
+
+function buildContractUrl(companyKey, codContrato, hubUrl = getHubPublicUrl()) {
+    const code = normalizeText(codContrato);
+    if (!code || code === '-') return null;
+    const participante = String(companyKey || 'NEXOMED').trim().toUpperCase() === 'BML' ? 'BML' : 'NEXOMED';
+    return `${hubUrl}/itens_arrematados?participante=${encodeURIComponent(participante)}&contrato=${encodeURIComponent(code)}`;
+}
+
+function buildMailOptions({
+    to,
+    groupedByCompany,
+    todayFormatted,
+    milestones = MILESTONES,
+    includeContractLinks = false,
+    text,
+    html
+}) {
     return {
         from: '"HUB - Nexomed" <hub@nexomed.com.br>',
         to,
         subject: buildEmailSubject(),
-        text: text ?? buildEmailText(groupedByCompany, todayFormatted, milestones),
-        html: html ?? buildEmailHtml(groupedByCompany, todayFormatted, milestones),
+        text: text ?? buildEmailText(groupedByCompany, todayFormatted, milestones, { includeContractLinks }),
+        html: html ?? buildEmailHtml(groupedByCompany, todayFormatted, milestones, { includeContractLinks }),
         headers: {
             // Impede o Gmail de agrupar alertas diarios com o mesmo assunto na mesma thread
             // e evita que o Gmail oculte blocos repetidos atras dos tres pontinhos (...)
@@ -355,7 +374,9 @@ function buildEmailSubject() {
     return 'Alerta de Vencimento de Contratos';
 }
 
-function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONES) {
+function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONES, options = {}) {
+    const includeContractLinks = options.includeContractLinks === true;
+    const hubUrl = getHubPublicUrl();
     const lines = [
         `HUB NEXOMED - Aviso de Vencimento de Contratos (Itens Arrematados)`,
         `Referência: ${todayFormatted}`,
@@ -379,8 +400,10 @@ function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONE
             lines.push(`${getMilestoneLabel(days)} (${list.length}):`);
             for (const c of list) {
                 const ufSuffix = c.uf && c.uf !== '-' ? ` (${c.uf})` : '';
+                const url = includeContractLinks ? buildContractUrl(company.key, c.codContrato, hubUrl) : null;
+                const linkSuffix = url ? ` | Link: ${url}` : '';
                 lines.push(
-                    `  - ${c.codContrato} | ${c.orgao}${ufSuffix} | Edital: ${c.edital} | Tipo: ${c.tipoContrato} | Classificação: ${c.classificacao} | Término: ${c.dataTerminoFormatted} | Itens: ${c.qtdItens}`
+                    `  - ${c.codContrato} | ${c.orgao}${ufSuffix} | Edital: ${c.edital} | Tipo: ${c.tipoContrato} | Classificação: ${c.classificacao || '-'} | Término: ${c.dataTerminoFormatted} | Itens: ${c.qtdItens}${linkSuffix}`
                 );
             }
         }
@@ -397,7 +420,8 @@ function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONE
  * Template HTML corporativo compativel com Microsoft Outlook (Word engine),
  * Outlook Web, Gmail e Apple Mail (tabelas aninhadas, CSS inline, bgcolor e MSO wrappers).
  */
-function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONES) {
+function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONES, options = {}) {
+    const includeContractLinks = options.includeContractLinks === true;
     const nexomedTotal = countCompanyContracts(groupedByCompany.NEXOMED || {}, milestones);
     const bmlTotal = countCompanyContracts(groupedByCompany.BML || {}, milestones);
     const totalContracts = nexomedTotal + bmlTotal;
@@ -409,7 +433,7 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
         (groupedByCompany.BML?.[1]?.length || 0) +
         (groupedByCompany.BML?.[7]?.length || 0);
 
-    const hubUrl = (process.env.HUB_PUBLIC_URL || 'https://hub.nexomed.com.br').replace(/\/+$/, '');
+    const hubUrl = getHubPublicUrl();
     const logoUrl = `${hubUrl}/assets/images/logo.png`;
     const year = new Date().getFullYear();
 
@@ -500,10 +524,16 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
                 .map((c, idx) => {
                     const rowBg = idx % 2 === 1 ? '#f9fafb' : '#ffffff';
                     const ufText = c.uf && c.uf !== '-' ? ` <span style="color:#6b7280;font-weight:400;">(${escapeHtml(c.uf)})</span>` : '';
+                    const contractUrl = includeContractLinks
+                        ? buildContractUrl(company.key, c.codContrato, hubUrl)
+                        : null;
+                    const contractCellHtml = contractUrl
+                        ? `<a href="${escapeHtml(contractUrl)}" target="_blank" rel="noopener noreferrer" style="color:${cStyle.accent};font-weight:700;text-decoration:underline;cursor:pointer;">${escapeHtml(c.codContrato)}</a>`
+                        : escapeHtml(c.codContrato);
                     return `
                         <tr bgcolor="${rowBg}" style="background-color:${rowBg};">
                             <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${cStyle.accent};white-space:nowrap;vertical-align:top;">
-                                ${escapeHtml(c.codContrato)}
+                                ${contractCellHtml}
                             </td>
                             <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;color:#111827;line-height:1.4;vertical-align:top;">
                                 ${escapeHtml(c.orgao)}${ufText}
@@ -748,9 +778,14 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
         .join('\n');
 }
 
-async function getAuthorizedRecipients(pool = pgPool) {
+async function getAuthorizedRecipientGroups(pool = pgPool) {
     const query = `
-        SELECT DISTINCT TRIM(u.email) AS email
+        SELECT
+            TRIM(u.email) AS email,
+            BOOL_OR(
+                UPPER(TRIM(r.name)) = 'ADMIN'
+                OR r.permissions->>'canViewLC' = 'true'
+            ) AS can_view_lc
         FROM users u
         JOIN roles r ON u.role = r.name
         WHERE u.is_active IS TRUE
@@ -764,10 +799,22 @@ async function getAuthorizedRecipients(pool = pgPool) {
                   AND COALESCE(r.permissions->>$1, 'true') <> 'false'
               )
           )
+        GROUP BY TRIM(u.email)
         ORDER BY 1 ASC
     `;
     const res = await pool.query(query, [CONTRACT_EXPIRY_ALERT_PERMISSION]);
-    return res.rows.map((r) => r.email);
+    const withLinks = [];
+    const withoutLinks = [];
+    for (const row of res.rows) {
+        if (row.can_view_lc) withLinks.push(row.email);
+        else withoutLinks.push(row.email);
+    }
+    return { withLinks, withoutLinks };
+}
+
+async function getAuthorizedRecipients(pool = pgPool) {
+    const { withLinks, withoutLinks } = await getAuthorizedRecipientGroups(pool);
+    return [...withLinks, ...withoutLinks].sort();
 }
 
 async function runItensArrematadosCronLogic(options = {}) {
@@ -853,12 +900,16 @@ async function runItensArrematadosCronLogic(options = {}) {
     }
 
     const notificationMsg = buildNotificationMessage(groupedByCompany, todayParts.formatted, milestones);
-    const emailHtml = buildEmailHtml(groupedByCompany, todayParts.formatted, milestones);
-    const emailText = buildEmailText(groupedByCompany, todayParts.formatted, milestones);
-    const authorizedRecipients = await getAuthorizedRecipients(pool);
+    const recipientGroups = await getAuthorizedRecipientGroups(pool);
+    const authorizedRecipients = [...recipientGroups.withLinks, ...recipientGroups.withoutLinks].sort();
 
     if (dryRun) {
-        console.log(`[Itens Arrematados Cron][DRY-RUN] ${totalContracts} contrato(s) encontrado(s) em ${todayParts.formatted}. Destinatários elegíveis: ${authorizedRecipients.length}.`);
+        const previewHtml = buildEmailHtml(groupedByCompany, todayParts.formatted, milestones, {
+            includeContractLinks: options.includeContractLinks !== false
+        });
+        console.log(
+            `[Itens Arrematados Cron][DRY-RUN] ${totalContracts} contrato(s) encontrado(s) em ${todayParts.formatted}. Destinatários elegíveis: ${authorizedRecipients.length} (com links=${recipientGroups.withLinks.length}, sem links=${recipientGroups.withoutLinks.length}).`
+        );
         return {
             dateIso: todayParts.iso,
             actionId,
@@ -867,10 +918,12 @@ async function runItensArrematadosCronLogic(options = {}) {
             totalContracts,
             groupedByCompany,
             notificationMsg,
-            emailHtml,
+            emailHtml: previewHtml,
             notified: false,
             emailed: false,
-            recipients: authorizedRecipients
+            recipients: authorizedRecipients,
+            recipientsWithLinks: recipientGroups.withLinks,
+            recipientsWithoutLinks: recipientGroups.withoutLinks
         };
     }
 
@@ -926,47 +979,71 @@ async function runItensArrematadosCronLogic(options = {}) {
         }
     }
 
-    // Resolucao segura de destinatarios de e-mail por ambiente
+    // Resolucao segura de destinatarios de e-mail por ambiente e permissao canViewLC
     const isProductionOrE2E = process.env.NODE_ENV === 'production' || process.env.HUB_E2E === '1';
-    let recipientsToSend = [];
+    const dispatchBatches = [];
 
     if (testEmail) {
-        recipientsToSend = testEmail
+        const testList = testEmail
             .split(',')
             .map((e) => e.trim())
             .filter(Boolean);
-        console.log(`[Itens Arrematados Cron][TEST-EMAIL] Modo validação: enviando exclusivamente para ${recipientsToSend.join(', ')} (sininho não alterado).`);
+        const withLinksFlag = options.includeContractLinks !== false;
+        if (testList.length > 0) {
+            dispatchBatches.push({ recipients: testList, includeContractLinks: withLinksFlag });
+        }
+        console.log(
+            `[Itens Arrematados Cron][TEST-EMAIL] Modo validação: enviando exclusivamente para ${testList.join(', ')} (links=${withLinksFlag}, sininho não alterado).`
+        );
     } else if (isProductionOrE2E) {
-        recipientsToSend = authorizedRecipients;
+        if (recipientGroups.withLinks.length > 0) {
+            dispatchBatches.push({ recipients: recipientGroups.withLinks, includeContractLinks: true });
+        }
+        if (recipientGroups.withoutLinks.length > 0) {
+            dispatchBatches.push({ recipients: recipientGroups.withoutLinks, includeContractLinks: false });
+        }
     } else if (process.env.ALERTAS_IA_TEST_EMAIL && process.env.ALERTAS_IA_TEST_EMAIL.trim()) {
-        recipientsToSend = process.env.ALERTAS_IA_TEST_EMAIL
+        const envList = process.env.ALERTAS_IA_TEST_EMAIL
             .split(',')
             .map((e) => e.trim())
             .filter(Boolean);
-        console.log(`[Itens Arrematados Cron] Ambiente não-produção: redirecionando envio para ALERTAS_IA_TEST_EMAIL (${recipientsToSend.length} destinatário(s)).`);
+        if (envList.length > 0) {
+            dispatchBatches.push({
+                recipients: envList,
+                includeContractLinks: options.includeContractLinks !== false
+            });
+        }
+        console.log(`[Itens Arrematados Cron] Ambiente não-produção: redirecionando envio para ALERTAS_IA_TEST_EMAIL (${envList.length} destinatário(s)).`);
     } else {
         console.log(`[Itens Arrematados Cron] Ambiente não-produção sem ALERTAS_IA_TEST_EMAIL: envio SMTP pulado com segurança (${authorizedRecipients.length} destinatário(s) elegível(is) no RBAC).`);
     }
 
     let emailed = false;
-    let mailInfo = null;
-    if (recipientsToSend.length > 0) {
+    const mailInfos = [];
+    const recipientsSent = [];
+
+    for (const batch of dispatchBatches) {
         const mailOptions = buildMailOptions({
-            to: recipientsToSend,
+            to: batch.recipients,
             groupedByCompany,
             todayFormatted: todayParts.formatted,
             milestones,
-            text: emailText,
-            html: emailHtml
+            includeContractLinks: batch.includeContractLinks
         });
-        mailInfo = await transporter.sendMail(mailOptions);
-        const acceptedCount = Array.isArray(mailInfo?.accepted) ? mailInfo.accepted.length : recipientsToSend.length;
-        const rejectedCount = Array.isArray(mailInfo?.rejected) ? mailInfo.rejected.length : 0;
-        emailed = acceptedCount > 0;
+        const info = await transporter.sendMail(mailOptions);
+        mailInfos.push(info);
+        const acceptedCount = Array.isArray(info?.accepted) ? info.accepted.length : batch.recipients.length;
+        const rejectedCount = Array.isArray(info?.rejected) ? info.rejected.length : 0;
+        if (acceptedCount > 0) {
+            emailed = true;
+            recipientsSent.push(...batch.recipients);
+        }
         console.log(
-            `[Itens Arrematados Cron] Resposta SMTP: messageId=${mailInfo?.messageId || '-'}, aceitos=${acceptedCount}, rejeitados=${rejectedCount}, resposta="${mailInfo?.response || '-'}".`
+            `[Itens Arrematados Cron] Resposta SMTP (links=${batch.includeContractLinks}): messageId=${info?.messageId || '-'}, aceitos=${acceptedCount}, rejeitados=${rejectedCount}, resposta="${info?.response || '-'}".`
         );
-    } else if (isProductionOrE2E) {
+    }
+
+    if (dispatchBatches.length === 0 && isProductionOrE2E) {
         console.log('[Itens Arrematados Cron] Nenhum usuário ativo com permissão alertas_contratos_itens_arrematados para receber e-mail.');
     }
 
@@ -978,8 +1055,11 @@ async function runItensArrematadosCronLogic(options = {}) {
         groupedByCompany,
         notified: inserted,
         emailed,
-        mailInfo,
-        recipients: recipientsToSend
+        mailInfo: mailInfos[0] || null,
+        mailInfos,
+        recipients: recipientsSent,
+        recipientsWithLinks: dispatchBatches.filter((b) => b.includeContractLinks).flatMap((b) => b.recipients),
+        recipientsWithoutLinks: dispatchBatches.filter((b) => !b.includeContractLinks).flatMap((b) => b.recipients)
     };
 }
 
@@ -1013,10 +1093,12 @@ module.exports = {
     groupExpiringContracts,
     getMilestoneLabel,
     buildNotificationMessage,
+    buildContractUrl,
     buildEmailSubject,
     buildEmailText,
     buildEmailHtml,
     buildMailOptions,
+    getAuthorizedRecipientGroups,
     getAuthorizedRecipients,
     runItensArrematadosCronLogic,
     initItensArrematadosCron
