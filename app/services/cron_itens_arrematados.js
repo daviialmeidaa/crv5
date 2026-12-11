@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const cron = require('node-cron');
 const nodemailer = require('nodemailer');
 const pgPool = require('../db/pgConnection');
@@ -7,8 +8,8 @@ const { CONTRACT_EXPIRY_ALERT_PERMISSION } = require('../middleware/rbac');
 
 const MODULE_NAME = 'ITENS_ARREMATADOS_VENCIMENTO';
 const TIMEZONE = 'America/Sao_Paulo';
-// Ordem do mais urgente (0 = Vence Hoje) para o mais distante (45 dias)
-const MILESTONES = Object.freeze([0, 7, 15, 30, 45]);
+// Ordem do mais urgente (0 = Vence Hoje, 1 = Vence Amanhã) para o mais distante (60 dias)
+const MILESTONES = Object.freeze([0, 1, 7, 15, 30, 45, 60]);
 
 const COMPANIES = Object.freeze([
     { key: 'NEXOMED', label: 'Nexomed', table: 'itens_arrematados."IA_NEXOMED"' },
@@ -227,6 +228,7 @@ function groupExpiringContracts(rows, companyKey, todayParts, options = {}) {
 
 function getMilestoneLabel(days) {
     if (days === 0) return 'Vence HOJE';
+    if (days === 1) return 'Vence AMANHÃ (1 dia)';
     return `Vence em ${days} dias`;
 }
 
@@ -258,9 +260,10 @@ function buildNotificationMessage(groupedByCompany, todayFormatted, milestones =
             lines.push(`<b>${escapeHtml(getMilestoneLabel(days))}:</b>`);
             for (const c of list) {
                 const ufSuffix = c.uf && c.uf !== '-' ? ` (${escapeHtml(c.uf)})` : '';
+                const classifSuffix = c.classificacao && c.classificacao !== '-' ? ` - ${escapeHtml(c.classificacao)}` : '';
                 const itensSuffix = c.qtdItens > 1 ? ` • ${c.qtdItens} itens` : '';
                 lines.push(
-                    `• <b>${escapeHtml(c.codContrato)}</b> - ${escapeHtml(c.orgao)}${ufSuffix} - Edital ${escapeHtml(c.edital)} - Término ${escapeHtml(c.dataTerminoFormatted)}${itensSuffix}`
+                    `• <b>${escapeHtml(c.codContrato)}</b> - ${escapeHtml(c.orgao)}${ufSuffix} - Edital ${escapeHtml(c.edital)}${classifSuffix} - Término ${escapeHtml(c.dataTerminoFormatted)}${itensSuffix}`
                 );
             }
         }
@@ -272,11 +275,19 @@ function buildNotificationMessage(groupedByCompany, todayFormatted, milestones =
 const MILESTONE_STYLES = Object.freeze({
     0: {
         bg: '#fef2f2',
+        border: '#b91c1c',
+        text: '#7f1d1d',
+        badgeBg: '#b91c1c',
+        badgeText: '#ffffff',
+        tag: 'CRÍTICO'
+    },
+    1: {
+        bg: '#fef2f2',
         border: '#dc2626',
         text: '#991b1b',
         badgeBg: '#dc2626',
         badgeText: '#ffffff',
-        tag: 'URGENTE'
+        tag: 'CRÍTICO — AMANHÃ'
     },
     7: {
         bg: '#fff7ed',
@@ -309,6 +320,14 @@ const MILESTONE_STYLES = Object.freeze({
         badgeBg: '#0097A7',
         badgeText: '#ffffff',
         tag: 'PLANEJAMENTO'
+    },
+    60: {
+        bg: '#f8fafc',
+        border: '#64748b',
+        text: '#334155',
+        badgeBg: '#475569',
+        badgeText: '#ffffff',
+        tag: 'AVISO PRÉVIO'
     }
 });
 
@@ -316,6 +335,21 @@ const COMPANY_STYLES = Object.freeze({
     NEXOMED: { accent: '#0097A7', headerBg: '#0f172a', badgeBg: '#e0f7fa', badgeText: '#006064' },
     BML: { accent: '#2563eb', headerBg: '#1e293b', badgeBg: '#dbeafe', badgeText: '#1e40af' }
 });
+
+function buildMailOptions({ to, groupedByCompany, todayFormatted, milestones = MILESTONES, text, html }) {
+    return {
+        from: '"HUB - Nexomed" <hub@nexomed.com.br>',
+        to,
+        subject: buildEmailSubject(),
+        text: text ?? buildEmailText(groupedByCompany, todayFormatted, milestones),
+        html: html ?? buildEmailHtml(groupedByCompany, todayFormatted, milestones),
+        headers: {
+            // Impede o Gmail de agrupar alertas diarios com o mesmo assunto na mesma thread
+            // e evita que o Gmail oculte blocos repetidos atras dos tres pontinhos (...)
+            'X-Entity-Ref-ID': `hub-ia-venc-${crypto.randomUUID()}`
+        }
+    };
+}
 
 function buildEmailSubject() {
     return 'Alerta de Vencimento de Contratos';
@@ -346,7 +380,7 @@ function buildEmailText(groupedByCompany, todayFormatted, milestones = MILESTONE
             for (const c of list) {
                 const ufSuffix = c.uf && c.uf !== '-' ? ` (${c.uf})` : '';
                 lines.push(
-                    `  - ${c.codContrato} | ${c.orgao}${ufSuffix} | Edital: ${c.edital} | Tipo: ${c.tipoContrato} | Término: ${c.dataTerminoFormatted} | Itens: ${c.qtdItens}`
+                    `  - ${c.codContrato} | ${c.orgao}${ufSuffix} | Edital: ${c.edital} | Tipo: ${c.tipoContrato} | Classificação: ${c.classificacao} | Término: ${c.dataTerminoFormatted} | Itens: ${c.qtdItens}`
                 );
             }
         }
@@ -368,10 +402,12 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
     const bmlTotal = countCompanyContracts(groupedByCompany.BML || {}, milestones);
     const totalContracts = nexomedTotal + bmlTotal;
     const urgentTotal =
-        ((groupedByCompany.NEXOMED?.[0]?.length || 0) +
-            (groupedByCompany.NEXOMED?.[7]?.length || 0) +
-            (groupedByCompany.BML?.[0]?.length || 0) +
-            (groupedByCompany.BML?.[7]?.length || 0));
+        (groupedByCompany.NEXOMED?.[0]?.length || 0) +
+        (groupedByCompany.NEXOMED?.[1]?.length || 0) +
+        (groupedByCompany.NEXOMED?.[7]?.length || 0) +
+        (groupedByCompany.BML?.[0]?.length || 0) +
+        (groupedByCompany.BML?.[1]?.length || 0) +
+        (groupedByCompany.BML?.[7]?.length || 0);
 
     const hubUrl = (process.env.HUB_PUBLIC_URL || 'https://hub.nexomed.com.br').replace(/\/+$/, '');
     const logoUrl = `${hubUrl}/assets/images/logo.png`;
@@ -416,7 +452,7 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
         });
     }
     kpiCards.push({
-        label: 'Hoje / 7 Dias',
+        label: 'Críticos (≤ 7 dias)',
         value: urgentTotal,
         bg: urgentTotal > 0 ? '#fef2f2' : '#f9fafb',
         border: urgentTotal > 0 ? '#fecaca' : '#e5e7eb',
@@ -459,29 +495,32 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
             const list = buckets[days] || [];
             if (list.length === 0) continue;
 
-            const mStyle = MILESTONE_STYLES[days] || MILESTONE_STYLES[45];
+            const mStyle = MILESTONE_STYLES[days] || MILESTONE_STYLES[60];
             const rowsHtml = list
                 .map((c, idx) => {
                     const rowBg = idx % 2 === 1 ? '#f9fafb' : '#ffffff';
                     const ufText = c.uf && c.uf !== '-' ? ` <span style="color:#6b7280;font-weight:400;">(${escapeHtml(c.uf)})</span>` : '';
                     return `
                         <tr bgcolor="${rowBg}" style="background-color:${rowBg};">
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${cStyle.accent};white-space:nowrap;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${cStyle.accent};white-space:nowrap;vertical-align:top;">
                                 ${escapeHtml(c.codContrato)}
                             </td>
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;color:#111827;line-height:1.4;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;color:#111827;line-height:1.4;vertical-align:top;">
                                 ${escapeHtml(c.orgao)}${ufText}
                             </td>
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;line-height:1.4;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;line-height:1.4;vertical-align:top;">
                                 ${escapeHtml(c.edital)}
                             </td>
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;vertical-align:top;">
                                 ${escapeHtml(c.tipoContrato)}
                             </td>
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${days === 0 ? '#b91c1c' : '#111827'};white-space:nowrap;text-align:center;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;line-height:1.4;vertical-align:top;">
+                                ${escapeHtml(c.classificacao || '-')}
+                            </td>
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:${days <= 1 ? '#b91c1c' : '#111827'};white-space:nowrap;text-align:center;vertical-align:top;">
                                 ${escapeHtml(c.dataTerminoFormatted)}
                             </td>
-                            <td style="padding:10px 12px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;text-align:center;vertical-align:top;">
+                            <td style="padding:10px 10px;border-bottom:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#4b5563;text-align:center;vertical-align:top;">
                                 ${c.qtdItens}
                             </td>
                         </tr>
@@ -510,12 +549,13 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
                             <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;">
                                 <thead>
                                     <tr bgcolor="#f3f4f6" style="background-color:#f3f4f6;">
-                                        <th width="16%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Contrato</th>
-                                        <th width="33%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Órgão / UF</th>
-                                        <th width="18%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Edital</th>
-                                        <th width="13%" align="left" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Tipo</th>
-                                        <th width="12%" align="center" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Término</th>
-                                        <th width="8%" align="center" style="padding:9px 12px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Itens</th>
+                                        <th width="13%" align="left" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Contrato</th>
+                                        <th width="29%" align="left" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Órgão / UF</th>
+                                        <th width="14%" align="left" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Edital</th>
+                                        <th width="12%" align="left" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Tipo</th>
+                                        <th width="14%" align="left" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;">Classificação</th>
+                                        <th width="11%" align="center" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Término</th>
+                                        <th width="7%" align="center" style="padding:9px 10px;border-bottom:1px solid #d1d5db;font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:0.4px;text-align:center;">Itens</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -578,11 +618,11 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
         <tr>
             <td align="center" style="padding:28px 14px;">
                 <!--[if (gte mso 9)|(IE)]>
-                <table role="presentation" width="780" align="center" cellpadding="0" cellspacing="0" border="0" style="width:780px;">
+                <table role="presentation" width="960" align="center" cellpadding="0" cellspacing="0" border="0" style="width:960px;">
                 <tr>
                 <td>
                 <![endif]-->
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:780px;background-color:#ffffff;border:1px solid #e5e7eb;border-collapse:collapse;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:960px;background-color:#ffffff;border:1px solid #e5e7eb;border-collapse:collapse;">
 
                     <!-- Header Corporativo HUB Nexomed -->
                     <tr>
@@ -701,7 +741,11 @@ function buildEmailHtml(groupedByCompany, todayFormatted, milestones = MILESTONE
         </tr>
     </table>
 </body>
-</html>`;
+</html>`
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join('\n');
 }
 
 async function getAuthorizedRecipients(pool = pgPool) {
@@ -907,13 +951,14 @@ async function runItensArrematadosCronLogic(options = {}) {
     let emailed = false;
     let mailInfo = null;
     if (recipientsToSend.length > 0) {
-        const mailOptions = {
-            from: '"HUB - Nexomed" <hub@nexomed.com.br>',
+        const mailOptions = buildMailOptions({
             to: recipientsToSend,
-            subject: buildEmailSubject(groupedByCompany, todayParts.formatted, milestones),
+            groupedByCompany,
+            todayFormatted: todayParts.formatted,
+            milestones,
             text: emailText,
             html: emailHtml
-        };
+        });
         mailInfo = await transporter.sendMail(mailOptions);
         const acceptedCount = Array.isArray(mailInfo?.accepted) ? mailInfo.accepted.length : recipientsToSend.length;
         const rejectedCount = Array.isArray(mailInfo?.rejected) ? mailInfo.rejected.length : 0;
@@ -971,6 +1016,7 @@ module.exports = {
     buildEmailSubject,
     buildEmailText,
     buildEmailHtml,
+    buildMailOptions,
     getAuthorizedRecipients,
     runItensArrematadosCronLogic,
     initItensArrematadosCron

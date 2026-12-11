@@ -77,7 +77,7 @@ test('Job Cobranca: busca agendamento com joins e persiste notificacao do usuari
     expect(emails.some((mail) => mail.html?.includes('QA-JOB-COBRANCA'))).toBe(true);
 });
 
-test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/7/15/30/45), respeita RBAC e idempotencia', async ({
+test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/1/7/15/30/45/60), respeita RBAC e idempotencia', async ({
     db,
     request
 }) => {
@@ -138,29 +138,32 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
     // 10 linhas do mesmo contrato BIO857 vencendo HOJE (0 dias) -> deve virar apenas 1 linha no alerta
     for (let i = 1; i <= 10; i++) {
         await db.query(
-            `INSERT INTO itens_arrematados."IA_NEXOMED" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "MATERIAL", "DATA_TERMINO")
-             VALUES ('QA-VENC-BIO857', 'Hospital Hoje QA', 'SP', 'PE 01/2026', 'ATA', $1, $2)`,
+            `INSERT INTO itens_arrematados."IA_NEXOMED" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "CLASSIFICACAO", "MATERIAL", "DATA_TERMINO")
+             VALUES ('QA-VENC-BIO857', 'Hospital Hoje QA', 'SP', 'PE 01/2026', 'ATA', 'OPME', $1, $2)`,
             [`Item ${i}`, addDays(0, 'br')]
         );
     }
-    // Nexomed 7 dias (ISO) e 45 dias (BR) + fora do marco + invalida
+    // Nexomed 1 dia (amanhã), 7 dias (ISO) e 45 dias (BR) + fora do marco + invalida
     await db.query(
         `INSERT INTO itens_arrematados."IA_NEXOMED" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "DATA_TERMINO")
          VALUES
-           ('QA-VENC-NEXO7', 'Hospital 7d QA', 'GO', 'PE 07/2026', 'ATA', $1),
-           ('QA-VENC-NEXO45', 'Hospital 45d QA', 'MG', 'PE 45/2026', 'CONTRATO', $2),
-           ('QA-VENC-FORA', 'Hospital Fora QA', 'RJ', 'PE 99/2026', 'ATA', $3),
+           ('QA-VENC-NEXO1', 'Hospital Amanha QA', 'SP', 'PE 01B/2026', 'ATA', $1),
+           ('QA-VENC-NEXO7', 'Hospital 7d QA', 'GO', 'PE 07/2026', 'ATA', $2),
+           ('QA-VENC-NEXO45', 'Hospital 45d QA', 'MG', 'PE 45/2026', 'CONTRATO', $3),
+           ('QA-VENC-FORA', 'Hospital Fora QA', 'RJ', 'PE 99/2026', 'ATA', $4),
            ('QA-VENC-NA', 'Hospital NA QA', 'RJ', 'PE 98/2026', 'ATA', 'N/A')`,
-        [addDays(7, 'iso'), addDays(45, 'br'), addDays(10, 'br')]
+        [addDays(1, 'br'), addDays(7, 'iso'), addDays(45, 'br'), addDays(10, 'br')]
     );
-    // BML 15 dias e 30 dias + CANCELADO
+    // BML 15 dias, 30 dias e 60 dias + fora (61 dias) + CANCELADO
     await db.query(
         `INSERT INTO itens_arrematados."IA_BML" ("COD_CONTRATO_CONCAT", "ORGAO", "UF", "EDITAL", "TIPO_CONTRATO", "DATA_TERMINO")
          VALUES
            ('QA-VENC-BML15', 'Hospital BML 15d QA', 'BA', 'PE 15/2026', 'ATA', $1),
            ('QA-VENC-BML30', 'Hospital BML 30d QA', 'PR', 'PE 30/2026', 'ATA', $2),
+           ('QA-VENC-BML60', 'Hospital BML 60d QA', 'RS', 'PE 60/2026', 'ATA', $3),
+           ('QA-VENC-BML61', 'Hospital BML 61d Fora', 'RS', 'PE 61/2026', 'ATA', $4),
            ('QA-VENC-BML-CANC', 'Hospital Cancelado', 'PR', 'PE 00/2026', 'ATA', 'CANCELADO')`,
-        [addDays(15, 'br'), addDays(30, 'br')]
+        [addDays(15, 'br'), addDays(30, 'br'), addDays(60, 'br'), addDays(61, 'br')]
     );
 
     const readAlertEmails = () =>
@@ -187,6 +190,8 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
     // BIO857 deduplicado para 1 unica ocorrencia
     expect(notifMsg.match(/QA-VENC-BIO857/g)?.length).toBe(1);
     expect(notifMsg).toContain('10 itens');
+    expect(notifMsg).toContain('QA-VENC-BML60');
+    expect(notifMsg).not.toContain('QA-VENC-BML61');
     expect(notifMsg).not.toContain('QA-VENC-FORA');
     expect(notifMsg).not.toContain('QA-VENC-NA');
     expect(notifMsg).not.toContain('QA-VENC-BML-CANC');
@@ -206,13 +211,18 @@ test('Job Itens Arrematados: deduplica contratos, agrupa por empresa e prazo (0/
 
     // Blocos separados por empresa e ordenados por urgencia
     expect(mail.html.match(/QA-VENC-BIO857/g)?.length).toBe(1);
-    expect(mail.html).toContain('Nexomed (3)');
-    expect(mail.html).toContain('BML (2)');
+    expect(mail.html).toContain('Nexomed (4)');
+    expect(mail.html).toContain('BML (3)');
     expect(mail.html).not.toContain('Unidade Nexomed');
     expect(mail.html).not.toContain('Unidade BML');
-    expect(mail.html.indexOf('Vence HOJE')).toBeLessThan(mail.html.indexOf('Vence em 7 dias'));
+    expect(mail.html.indexOf('Vence HOJE')).toBeLessThan(mail.html.indexOf('Vence AMANHÃ (1 dia)'));
+    expect(mail.html.indexOf('Vence AMANHÃ (1 dia)')).toBeLessThan(mail.html.indexOf('Vence em 7 dias'));
     expect(mail.html.indexOf('Vence em 7 dias')).toBeLessThan(mail.html.indexOf('Vence em 45 dias'));
     expect(mail.html.indexOf('Vence em 15 dias')).toBeLessThan(mail.html.indexOf('Vence em 30 dias'));
+    expect(mail.html.indexOf('Vence em 30 dias')).toBeLessThan(mail.html.indexOf('Vence em 60 dias'));
+    expect(mail.html).toContain('Classificação');
+    expect(mail.html).toContain('OPME');
+    expect(mail.html).not.toContain('QA-VENC-BML61');
 
     // Verifica isolamento no sininho via /api/notifications
     const lc3Headers = await auth(request, 'lc3.alerta@example.invalid');

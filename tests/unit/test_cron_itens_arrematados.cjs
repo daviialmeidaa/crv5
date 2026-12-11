@@ -9,7 +9,8 @@ const {
     groupExpiringContracts,
     buildNotificationMessage,
     buildEmailSubject,
-    buildEmailHtml
+    buildEmailHtml,
+    buildMailOptions
 } = require('../../app/services/cron_itens_arrematados');
 
 test('parseDataTermino aceita DD/MM/YYYY, YYYY-MM-DD, ISO e Date; rejeita textos e datas invalidas', () => {
@@ -67,7 +68,7 @@ test('getTodayInSaoPaulo respeita o calendario de Brasilia mesmo quando UTC ja v
     assert.equal(getTodayInSaoPaulo(lateNightBrt).formatted, '07/12/2026');
 });
 
-test('groupExpiringContracts filtra marcos 0/7/15/30/45, deduplica por contrato e ignora datas sujas', () => {
+test('groupExpiringContracts filtra marcos 0/1/7/15/30/45/60, deduplica por contrato e ignora datas sujas', () => {
     const today = { year: 2026, month: 6, day: 1, iso: '2026-06-01', formatted: '01/06/2026' };
     const rows = [
         // 10 linhas do mesmo contrato BIO857 vencendo HOJE (0 dias)
@@ -80,6 +81,8 @@ test('groupExpiringContracts filtra marcos 0/7/15/30/45, deduplica por contrato 
             TIPO_CONTRATO: 'ATA',
             DATA_TERMINO: '01/06/2026'
         })),
+        // 1 dia (amanhã)
+        { CHAVE: 19, COD_CONTRATO_CONCAT: 'BIO899', ORGAO: 'Hospital Amanhã', UF: 'SP', EDITAL: 'PE 19/2026', DATA_TERMINO: '02/06/2026' },
         // 7 dias (formato YYYY-MM-DD)
         { CHAVE: 20, COD_CONTRATO_CONCAT: 'BIO900', ORGAO: 'HC', UF: 'GO', EDITAL: 'PE 20/2026', DATA_TERMINO: '2026-06-08' },
         // 15 dias
@@ -88,26 +91,35 @@ test('groupExpiringContracts filtra marcos 0/7/15/30/45, deduplica por contrato 
         { CHAVE: 22, COD_CONTRATO_CONCAT: 'BIO902', ORGAO: 'HGG', UF: 'GO', EDITAL: 'PE 22/2026', DATA_TERMINO: '01/07/2026' },
         // 45 dias
         { CHAVE: 23, COD_CONTRATO_CONCAT: 'BIO903', ORGAO: 'UFG', UF: 'GO', EDITAL: 'PE 23/2026', DATA_TERMINO: '16/07/2026' },
+        // 60 dias
+        { CHAVE: 30, COD_CONTRATO_CONCAT: 'BIO910', ORGAO: 'HUSM', UF: 'RS', EDITAL: 'PE 30/2026', DATA_TERMINO: '31/07/2026' },
         // Fora dos marcos e datas invalidas
         { CHAVE: 24, COD_CONTRATO_CONCAT: 'BIO904', ORGAO: 'Fora -1', DATA_TERMINO: '31/05/2026' },
+        { CHAVE: 33, COD_CONTRATO_CONCAT: 'BIO913', ORGAO: 'Fora 2', DATA_TERMINO: '03/06/2026' },
         { CHAVE: 25, COD_CONTRATO_CONCAT: 'BIO905', ORGAO: 'Fora 6', DATA_TERMINO: '07/06/2026' },
         { CHAVE: 26, COD_CONTRATO_CONCAT: 'BIO906', ORGAO: 'Fora 46', DATA_TERMINO: '17/07/2026' },
+        { CHAVE: 31, COD_CONTRATO_CONCAT: 'BIO911', ORGAO: 'Fora 59', DATA_TERMINO: '30/07/2026' },
+        { CHAVE: 32, COD_CONTRATO_CONCAT: 'BIO912', ORGAO: 'Fora 61', DATA_TERMINO: '01/08/2026' },
         { CHAVE: 27, COD_CONTRATO_CONCAT: 'BIO907', ORGAO: 'Invalida', DATA_TERMINO: 'N/A' },
         { CHAVE: 28, COD_CONTRATO_CONCAT: 'BIO908', ORGAO: 'Cancelado', DATA_TERMINO: 'CANCELADO' },
         { CHAVE: 29, COD_CONTRATO_CONCAT: 'BIO909', ORGAO: 'Vazia', DATA_TERMINO: '' }
     ];
 
     const { buckets, invalidDates } = groupExpiringContracts(rows, 'NEXOMED', today);
-    assert.deepEqual([...MILESTONES], [0, 7, 15, 30, 45]);
+    assert.deepEqual([...MILESTONES], [0, 1, 7, 15, 30, 45, 60]);
     assert.equal(invalidDates, 2); // N/A e CANCELADO (vazia nao conta como invalida)
     assert.equal(buckets[0].length, 1);
     assert.equal(buckets[0][0].codContrato, 'BIO857');
     assert.equal(buckets[0][0].qtdItens, 10);
+    assert.equal(buckets[1].length, 1);
+    assert.equal(buckets[1][0].codContrato, 'BIO899');
     assert.equal(buckets[7].length, 1);
     assert.equal(buckets[15].length, 1);
     assert.equal(buckets[30].length, 1);
     assert.equal(buckets[45].length, 1);
-    assert.equal(diffCalendarDays(parseDataTermino('16/07/2026'), today), 45);
+    assert.equal(buckets[60].length, 1);
+    assert.equal(buckets[60][0].codContrato, 'BIO910');
+    assert.equal(diffCalendarDays(parseDataTermino('31/07/2026'), today), 60);
 });
 
 test('groupExpiringContracts suporta hook filterFn para futura regra de status', () => {
@@ -126,54 +138,76 @@ test('groupExpiringContracts suporta hook filterFn para futura regra de status',
 test('buildNotificationMessage e buildEmailHtml ordenam por urgencia, separam empresas e escapam HTML', () => {
     const grouped = {
         NEXOMED: {
-            0: [{ codContrato: 'BIO<1>', orgao: 'Hospital "A" & B', uf: 'SP', edital: 'PE 1', tipoContrato: 'ATA', dataTerminoFormatted: '01/06/2026', qtdItens: 3 }],
+            0: [{ codContrato: 'BIO<1>', orgao: 'Hospital "A" & B', uf: 'SP', edital: 'PE 1', tipoContrato: 'ATA', classificacao: 'OPME', dataTerminoFormatted: '01/06/2026', qtdItens: 3 }],
+            1: [{ codContrato: 'BIO1D', orgao: 'Hospital Amanhã', uf: 'SP', edital: 'PE 1B', tipoContrato: 'ATA', classificacao: 'CONSIGNADO', dataTerminoFormatted: '02/06/2026', qtdItens: 1 }],
             7: [],
-            15: [{ codContrato: 'BIO2', orgao: 'Hospital C', uf: 'GO', edital: 'PE 2', tipoContrato: 'ATA', dataTerminoFormatted: '16/06/2026', qtdItens: 1 }],
+            15: [{ codContrato: 'BIO2', orgao: 'Hospital C', uf: 'GO', edital: 'PE 2', tipoContrato: 'ATA', classificacao: 'VENDA DIRETA', dataTerminoFormatted: '16/06/2026', qtdItens: 1 }],
             30: [],
-            45: []
+            45: [],
+            60: []
         },
         BML: {
             0: [],
-            7: [{ codContrato: 'BML7', orgao: '<script>xss</script>', uf: 'MG', edital: 'PE 3', tipoContrato: 'CONTRATO', dataTerminoFormatted: '08/06/2026', qtdItens: 1 }],
+            1: [],
+            7: [{ codContrato: 'BML7', orgao: '<script>xss</script>', uf: 'MG', edital: 'PE 3', tipoContrato: 'CONTRATO', classificacao: 'COMODATO', dataTerminoFormatted: '08/06/2026', qtdItens: 1 }],
             15: [],
             30: [],
-            45: [{ codContrato: 'BML45', orgao: 'Hospital D', uf: 'RJ', edital: 'PE 4', tipoContrato: 'ATA', dataTerminoFormatted: '16/07/2026', qtdItens: 2 }]
+            45: [{ codContrato: 'BML45', orgao: 'Hospital D', uf: 'RJ', edital: 'PE 4', tipoContrato: 'ATA', classificacao: 'OPME', dataTerminoFormatted: '16/07/2026', qtdItens: 2 }],
+            60: [{ codContrato: 'BML60', orgao: 'Hospital E', uf: 'RS', edital: 'PE 5', tipoContrato: 'ATA', classificacao: 'NORMAL', dataTerminoFormatted: '31/07/2026', qtdItens: 1 }]
         }
     };
 
     const msg = buildNotificationMessage(grouped, '01/06/2026');
-    assert.ok(msg.includes('NEXOMED (2)'));
-    assert.ok(msg.includes('BML (2)'));
-    assert.ok(msg.indexOf('Vence HOJE') < msg.indexOf('Vence em 15 dias'));
+    assert.ok(msg.includes('NEXOMED (3)'));
+    assert.ok(msg.includes('BML (3)'));
+    assert.ok(msg.indexOf('Vence HOJE') < msg.indexOf('Vence AMANHÃ (1 dia)'));
+    assert.ok(msg.indexOf('Vence AMANHÃ (1 dia)') < msg.indexOf('Vence em 15 dias'));
     assert.ok(msg.indexOf('Vence em 7 dias') < msg.indexOf('Vence em 45 dias'));
+    assert.ok(msg.indexOf('Vence em 45 dias') < msg.indexOf('Vence em 60 dias'));
     assert.ok(!msg.includes('<script>'));
     assert.ok(msg.includes('&lt;script&gt;xss&lt;/script&gt;'));
 
     const html = buildEmailHtml(grouped, '01/06/2026');
     assert.equal(buildEmailSubject(grouped, '01/06/2026'), 'Alerta de Vencimento de Contratos');
-    assert.ok(html.includes('Nexomed (2)'));
-    assert.ok(html.includes('BML (2)'));
+    assert.ok(html.includes('Nexomed (3)'));
+    assert.ok(html.includes('BML (3)'));
     assert.ok(!html.includes('Unidade Nexomed'));
     assert.ok(!html.includes('Unidade BML'));
     assert.ok(!html.includes('<script>'));
     assert.ok(html.includes(escapeHtml('Hospital "A" & B')));
-    assert.ok(html.indexOf('Vence HOJE') < html.indexOf('Vence em 15 dias'));
+    assert.ok(html.indexOf('Vence HOJE') < html.indexOf('Vence AMANHÃ (1 dia)'));
+    assert.ok(html.indexOf('Vence AMANHÃ (1 dia)') < html.indexOf('Vence em 15 dias'));
+    assert.ok(html.indexOf('Vence em 45 dias') < html.indexOf('Vence em 60 dias'));
+    assert.ok(html.includes('CRÍTICO — AMANHÃ'));
+    assert.ok(html.includes('AVISO PRÉVIO'));
+    assert.ok(html.includes('Classificação'));
+    assert.ok(html.includes('CONSIGNADO'));
+    assert.ok(html.includes('COMODATO'));
+    assert.ok(html.includes('max-width:960px'));
     assert.ok(!html.includes('Acessar Itens Arrematados'));
     assert.ok(!html.includes('desconsidere'));
     assert.ok(!html.includes('Equipe HUB Nexomed'));
     assert.ok(html.includes('Hub Nexomed'));
+
+    const mail1 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026' });
+    const mail2 = buildMailOptions({ to: ['a@example.invalid'], groupedByCompany: grouped, todayFormatted: '01/06/2026' });
+    assert.equal(mail1.subject, 'Alerta de Vencimento de Contratos');
+    assert.ok(mail1.headers['X-Entity-Ref-ID']);
+    assert.notEqual(mail1.headers['X-Entity-Ref-ID'], mail2.headers['X-Entity-Ref-ID']);
 });
 
 test('buildEmailHtml omite completamente empresa sem contratos (tabela, KPI e preheader)', () => {
     const onlyNexomed = {
         NEXOMED: {
             0: [],
+            1: [],
             7: [{ codContrato: 'BIO777', orgao: 'Hospital Único', uf: 'SP', edital: 'PE 77', tipoContrato: 'ATA', dataTerminoFormatted: '08/06/2026', qtdItens: 2 }],
             15: [],
             30: [],
-            45: []
+            45: [],
+            60: []
         },
-        BML: { 0: [], 7: [], 15: [], 30: [], 45: [] }
+        BML: { 0: [], 1: [], 7: [], 15: [], 30: [], 45: [], 60: [] }
     };
 
     const html = buildEmailHtml(onlyNexomed, '01/06/2026');
